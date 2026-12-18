@@ -13,7 +13,10 @@ fn tls_config() -> rustls::ClientConfig {
         .get_or_init(|| {
             let mut roots = rustls::RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            // rustls 0.23.48+ 把 ring 的 default_provider 标为 deprecated（ring 不支持后量子密钥交换）；仍按设计固定使用 ring。
+            #[allow(deprecated)]
+            let provider = rustls::crypto::ring::default_provider();
+            let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
                 .with_safe_default_protocol_versions()
                 // ring provider 支持 TLS 1.2 / 1.3 的默认套件，这里不会失败
                 .expect("ring crypto provider supports the default TLS versions")

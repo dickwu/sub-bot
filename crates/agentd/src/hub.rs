@@ -1285,7 +1285,10 @@ impl Hub {
             }
             tools.push(tool);
         }
-        let requested_effort = req.reasoning_effort.or(p.reasoning_effort).or(self.config.default_reasoning_effort);
+        // 优先级：请求 / CLI 显式 effort > 模型自带默认（gpt-6.3-astra = xhigh，仅新建会话）> profile reasoningEffort > 全局 defaultReasoningEffort。
+        // 恢复的会话沿用文件里保存的请求值，不套用模型默认。
+        let model_default = if restore.is_none() { agent_ai::models::preferred_default_effort(provider_id, &model) } else { None };
+        let requested_effort = req.reasoning_effort.or(model_default).or(p.reasoning_effort).or(self.config.default_reasoning_effort);
         let deep_spec = self.deep_model_spec(p, provider_id);
         let llm = self.llm_settings(p, provider_id, &account, req.stream_idle_timeout_secs, req.llm_max_retries);
         let depth = req.depth.unwrap_or(if p.auto_route { Depth::Auto } else { Depth::Standard });
@@ -2338,6 +2341,38 @@ pub(crate) mod tests {
         prompt_and_wait(&h, "hello").await;
         assert_eq!(seen.lock().unwrap().last().unwrap().reasoning, Some(ThinkingLevel::Max));
         assert_eq!(h.requested_effort(), Some(ThinkingLevel::Max));
+    }
+
+    /// gpt-6.3-astra：没有显式 effort 时用 xhigh，优先于 profile / 全局默认；显式 effort 仍然生效；其它模型不受影响。
+    #[test]
+    fn gpt_6_3_astra_uses_xhigh_unless_effort_is_explicit() {
+        let mut hub = Hub::new(config(), "faux", None, None).unwrap();
+        let inner = Arc::get_mut(&mut hub).unwrap();
+        inner.providers.insert("openai".into(), Arc::new(RecordingProvider { id: "openai", seen: Seen::default(), models: vec![] }));
+        inner.config.default_reasoning_effort = Some(ThinkingLevel::High);
+        let profile = inner.config.profiles.get_mut("default").unwrap();
+        profile.provider = Some("openai".into());
+        profile.model = Some("gpt-6.1-sol".into());
+        profile.reasoning_effort = Some(ThinkingLevel::High);
+        profile.allowed_models = None;
+        let client = hub.config.clients[0].clone();
+        let effort = |model: Option<&str>, requested: Option<ThinkingLevel>| {
+            let h = hub.create_session(&client, SessionRequest { model: model.map(str::to_string), reasoning_effort: requested, ..Default::default() }).unwrap();
+            let f = h.effort_fields();
+            (h.model(), f["reasoningEffort"].clone(), f["requestedReasoningEffort"].clone())
+        };
+        let xhigh = serde_json::json!("xhigh");
+        let high = serde_json::json!("high");
+        assert_eq!(effort(Some("gpt-6.3-astra"), None), ("gpt-6.3-astra".to_string(), xhigh.clone(), xhigh.clone()));
+        assert_eq!(effort(Some("gpt-6.3-astra"), Some(ThinkingLevel::Max)).1, serde_json::json!("max"));
+        assert_eq!(effort(Some("gpt-6.3-astra"), Some(ThinkingLevel::High)).1, high.clone());
+        assert_eq!(effort(Some("gpt-6.2-astra"), None).1, high.clone());
+        assert_eq!(effort(None, None), ("gpt-6.1-sol".to_string(), high.clone(), high.clone()));
+        // profile 默认模型就是 gpt-6.3-astra 时同样用 xhigh。
+        let _ = effort;
+        Arc::get_mut(&mut hub).unwrap().config.profiles.get_mut("default").unwrap().model = Some("gpt-6.3-astra".into());
+        let h = hub.create_session(&client, SessionRequest::default()).unwrap();
+        assert_eq!((h.model(), h.effort_fields()["reasoningEffort"].clone()), ("gpt-6.3-astra".to_string(), xhigh));
     }
 
     #[tokio::test]

@@ -153,7 +153,7 @@ curl -X DELETE "localhost:7878/v1/sessions/$SID?purge=true" -H "Authorization: B
 }
 ```
 
-内置上下文窗口：`gpt-6.2-astra` / `gpt-6.2-sol` 为 1,050,000（与下面的计价分档无关）；其它模型沿用保守值：Claude（已列出的 4.x / 5.x）200k；其它 gpt-5.x / gpt-6.x 400k；gpt-4.1 1M；o 系列 200k；其它 128k。窗口包含输出，压缩阈值留出了回复空间。
+内置上下文窗口：`gpt-6.2-astra` / `gpt-6.2-sol` / `gpt-6.3-astra` 为 1,050,000（与下面的计价分档无关）；其它模型沿用保守值：Claude（已列出的 4.x / 5.x）200k；其它 gpt-5.x / gpt-6.x 400k；gpt-4.1 1M；o 系列 200k；其它 128k。窗口包含输出，压缩阈值留出了回复空间。
 
 ### 触发与估计
 
@@ -395,7 +395,7 @@ sub-bot serve --bind 127.0.0.1:7878 --unix-socket   # 自动读取默认路径�
 
 试用时可加上 `--provider faux`，不调用 OpenAI。若要让 `serve` 也不联网更新估测价格，配置 `pricing.source: "builtin"`（见「用量统计」）。
 
-**默认 OpenAI 模型**：默认仍是 `gpt-6.1-sol`。使用内置配置且 provider 为 OpenAI 时，内置 `default` profile 的 `allowedModels` 包含 `gpt-6.1-sol`、`gpt-6-astra`、`gpt-6.2-astra` 和 `gpt-6.2-sol`（`serve` / `run` / `rpc` 进程的 `--model` 显式指定的其它模型也会加入自己的内置列表）。用 `ask --model` 不会扩大服务端的列表。配置文件中可自行设置 `allowedModels`，不填则不限制。
+**默认 OpenAI 模型**：自 v0.14.2 起默认是 `gpt-6.3-astra`。使用内置配置且 provider 为 OpenAI 时，内置 `default` profile 的 `allowedModels` 只包含 `gpt-6.3-astra`（`serve` / `run` / `rpc` 进程的 `--model` 显式指定的其它模型也会加入自己的内置列表）。用 `ask --model` 不会扩大服务端的列表。配置文件中可自行设置 `allowedModels`，不填则不限制。
 
 `serve` 收到 Ctrl-C 或 SIGTERM 时停止接受新会话/提交，取消正在运行的会话，等运行收尾并写入 JSONL 后退出。
 
@@ -467,7 +467,7 @@ macOS 和 Linux 的查找顺序相同：
 
 ```jsonc
 {
-  "defaultModel": "gpt-6.1-sol",            // 默认 gpt-6.1-sol
+  "defaultModel": "gpt-6.3-astra",           // 默认 gpt-6.3-astra
   "sessionIdleTtlSecs": 3600,                 // 普通会话空闲 TTL，0 禁用
   "chatSessionTtlSecs": 600,                  // /v1/chat 自动创建会话的空闲 TTL，0 禁用（独立于普通 TTL）
   "maxSessionsPerClient": 64,                // 每个 client 的内存会话上限，0 不限制
@@ -493,8 +493,8 @@ macOS 和 Linux 的查找顺序相同：
       "workspaceRoots": ["/home/me/code"],     // 第一个可用目录是默认 cwd；匹配的 workspace 决定项目上下文边界
       "allowedWorkspaceRoots": ["*"],          // 可选，默认 ["*"]；[] 仅 workspaceRoots，或填额外允许的绝对目录
       "tools": ["read", "ls", "grep", "find", "edit", "write", "bash"],  // 白名单，默认就是这些；也可写 "preset:readonly" / "preset:no-shell"（见「内置工具与预设」）
-      "model": "gpt-6.1-sol",                  // profile 默认模型
-      "allowedModels": ["gpt-6.1-sol", "gpt-6-astra", "gpt-6.2-astra", "gpt-6.2-sol"],  // 可选：支持 * 通配，不填则不限制
+      "model": "gpt-6.3-astra",                // profile 默认模型
+      "allowedModels": ["gpt-6.3-astra"],  // 可选：支持 * 通配，不填则不限制
       "reasoningEffort": "high",               // 可选：none|minimal|low|medium|high|xhigh|max 或 provider 小写名称
       "api": "auto",                           // 可选：auto|chat|responses，覆盖 defaultApi
       "maxOutputTokens": 8000,                 // 可选：单次模型调用的输出上限
@@ -586,6 +586,7 @@ sub-bot --model gpt-6-astra --reasoning-effort xhigh run --json "say hi"
 | gpt-5.6-luna/sol/terra, gpt-6-luna/sol, gpt-6.1-terra | none, low … max | high, xhigh, max |
 | gpt-6-astra, gpt-6.1-sol | low … max | high, xhigh, max |
 | gpt-6.2-astra, gpt-6.2-sol | low, medium, high, xhigh, max | high, xhigh, max |
+| gpt-6.3-astra | low, medium, high, xhigh, max | high, xhigh, max（`default=xhigh`） |
 | o3 | low, medium, high | low, medium, high |
 | chat-latest | medium | medium |
 | gpt-4.x / 3.5 | 不支持 reasoning_effort | - |
@@ -608,6 +609,8 @@ sub-bot probe-efforts --model claude-opus-4-5 --thinking enabled --anthropic-key
 ## 动态推理强度与模型路由（v0.8.0）
 
 ### 动态推理强度
+
+**gpt-6.3-astra 的默认推理强度**：新建会话使用 `gpt-6.3-astra` 且调用方没有显式指定 `--effort` / `reasoningEffort` 时，使用 `xhigh`，优先于 profile 的 `reasoningEffort` 和全局 `defaultReasoningEffort`；显式指定的 effort 仍然生效。恢复的会话沿用保存的值。
 
 每个会话保存一个**请求的**推理强度（`requestedReasoningEffort`）和按当前模型解析后的**实际**值（`reasoningEffort`）。所有修改都经过 `agent_ai::models::resolve_effort`（已知模型只允许目录中最高三档，超出时钳制并记 warn，原因写在 `effortAdjusted`）。修改是**粘性的**：从这条消息起一直生效，并且从**下一次模型调用**开始生效——运行中修改也一样（例如当前工具调用结束后的那次调用）。名称语法非法返回 400。
 

@@ -370,6 +370,8 @@ pub(super) fn official_prices() -> BTreeMap<String, ModelPrice> {
     // models.dev (2026-11-17): only the short (30m) write rate is known, in both context bands.
     insert_openai(&mut m, "openai/gpt-6.2-astra", 8.0, 40.0, 0.4, 10.0, None, 16.0, 60.0, 0.8, 20.0, None);
     insert_openai(&mut m, "openai/gpt-6.2-sol", 2.0, 10.0, 0.1, 2.5, None, 4.0, 15.0, 0.2, 5.0, None);
+    // models.dev (2026-12-18): same rates as gpt-6.2-astra.
+    insert_openai(&mut m, "openai/gpt-6.3-astra", 8.0, 40.0, 0.4, 10.0, None, 16.0, 60.0, 0.8, 20.0, None);
     m
 }
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.2] - 2026-12-18
+
+- Added GPT-6.3 Astra (`gpt-6.3-astra`): reasoning efforts `low, medium, high, xhigh, max`, 1,050,000-token context window, and builtin prices from models.dev (`8 / 40 / 0.4 / 10`, long context `16 / 60 / 0.8 / 20`).
+- `gpt-6.3-astra` defaults to reasoning effort `xhigh` (`models` shows `default=xhigh`). A new session on this model without an explicit `--effort` / `reasoningEffort` uses `xhigh`, ahead of the profile `reasoningEffort` and global `defaultReasoningEffort`; an explicit effort still applies. Restored sessions keep their saved effort.
+- OpenAI now defaults to `gpt-6.3-astra`: `DEFAULT_OPENAI_MODEL` is `gpt-6.3-astra`, and the built-in default profile's `allowedModels` (no config file, OpenAI provider) is only `gpt-6.3-astra`. Existing config files keep their own `defaultModel`, profile `model` and `allowedModels`. Older model metadata and prices remain for historical usage.
+- Dependencies: `cargo update` (clap 4.6.10, rmcp 3.16.0, tokio 1.54.2, rustls 0.23.49, serde 1.0.230, and others).
+
 ## [0.14.1] - 2026-11-17
 
 - Fixed `ask` to forward `--model` (or `SUB_BOT_MODEL`) to the daemon for new sessions in both streaming and async mode. The daemon checks the profile's `allowedModels`; a disallowed model returns HTTP 400 and the CLI prints the server error. Resuming keeps the session model; `--effort` can still update the session. **Upgrade note:** unset `SUB_BOT_MODEL` or scope it to `serve` if new asks should use the daemon's defaults.

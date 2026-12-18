@@ -654,9 +654,9 @@ fn default_model() -> String {
 }
 
 /// 默认 OpenAI 模型（全局 defaultModel 的默认值）。
-pub const DEFAULT_OPENAI_MODEL: &str = "gpt-6.1-sol";
+pub const DEFAULT_OPENAI_MODEL: &str = "gpt-6.3-astra";
 /// 内置 default profile（无配置文件、provider=openai）默认只允许的 OpenAI 模型；需要其它模型时在 profile 的 allowedModels 中显式添加。
-pub const DEFAULT_OPENAI_ALLOWED_MODELS: &[&str] = &["gpt-6.1-sol", "gpt-6-astra", "gpt-6.2-astra", "gpt-6.2-sol"];
+pub const DEFAULT_OPENAI_ALLOWED_MODELS: &[&str] = &["gpt-6.3-astra"];
 
 /// provider=anthropic 且没有配置/请求模型时使用的默认 Claude 模型。
 pub const DEFAULT_CLAUDE_MODEL: &str = "claude-opus-5-5";
@@ -1384,13 +1384,17 @@ mod tests {
         assert!(example.profiles["coder"].allows_any_workspace());
         assert!(example.profiles["reviewer"].allowed_workspace_roots.is_empty());
         assert_eq!(example.profiles["docs-writer"].allowed_workspace_roots, [PathBuf::from("/Volumes/Docs")]);
-        assert!(Config::model_allowed(&example.profiles["coder"], "gpt-6-astra") && !Config::model_allowed(&example.profiles["coder"], "gpt-4.1-mini"));
+        assert!(
+            Config::model_allowed(&example.profiles["coder"], "gpt-6.3-astra")
+                && !Config::model_allowed(&example.profiles["coder"], "gpt-6-astra")
+                && !Config::model_allowed(&example.profiles["coder"], "gpt-4.1-mini")
+        );
     }
 
     #[test]
     fn default_openai_model_and_fallback_allowed_models() {
-        assert_eq!(DEFAULT_OPENAI_MODEL, "gpt-6.1-sol");
-        assert_eq!(DEFAULT_OPENAI_ALLOWED_MODELS, ["gpt-6.1-sol", "gpt-6-astra", "gpt-6.2-astra", "gpt-6.2-sol"]);
+        assert_eq!(DEFAULT_OPENAI_MODEL, "gpt-6.3-astra");
+        assert_eq!(DEFAULT_OPENAI_ALLOWED_MODELS, ["gpt-6.3-astra"]);
         let parsed: Config = serde_json::from_str(r#"{"profiles":{}}"#).unwrap();
         assert_eq!(parsed.default_model, DEFAULT_OPENAI_MODEL);
         let allowed = |cfg: &Config| cfg.profiles["default"].allowed_models.clone();
@@ -1400,13 +1404,16 @@ mod tests {
             let cfg = Config::fallback_for(provider, None, "t", PathBuf::from("."));
             assert_eq!(cfg.default_model, DEFAULT_OPENAI_MODEL);
             assert_eq!(allowed(&cfg).as_ref(), Some(&defaults));
-            assert!(Config::model_allowed(&cfg.profiles["default"], "gpt-6-astra"));
+            assert!(Config::model_allowed(&cfg.profiles["default"], "gpt-6.3-astra"));
+            assert!(!Config::model_allowed(&cfg.profiles["default"], "gpt-6-astra"));
             assert!(!Config::model_allowed(&cfg.profiles["default"], "gpt-5.5"));
             cfg.validate().unwrap();
         }
         // --model 指定列表内模型：不重复；列表外模型：加入且不会被拒绝。
+        let cfg = Config::fallback_for(None, Some("gpt-6.3-astra".into()), "t", PathBuf::from("."));
+        assert_eq!((cfg.default_model.as_str(), allowed(&cfg)), ("gpt-6.3-astra", Some(defaults.clone())));
         let cfg = Config::fallback_for(None, Some("gpt-6-astra".into()), "t", PathBuf::from("."));
-        assert_eq!((cfg.default_model.as_str(), allowed(&cfg)), ("gpt-6-astra", Some(defaults.clone())));
+        assert_eq!((cfg.default_model.as_str(), allowed(&cfg)), ("gpt-6-astra", Some(std::iter::once("gpt-6-astra".to_string()).chain(defaults.clone()).collect())));
         let cfg = Config::fallback_for(Some("openai"), Some("gpt-5.5".into()), "t", PathBuf::from("."));
         assert_eq!(allowed(&cfg), Some(std::iter::once("gpt-5.5".into()).chain(defaults).collect()));
         assert!(Config::model_allowed(&cfg.profiles["default"], "gpt-5.5"));

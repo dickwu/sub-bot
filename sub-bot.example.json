@@ -9,7 +9,7 @@
   },
   "shutdownGraceSecs": 10,
   "defaultProvider": "openai",
-  "defaultModel": "gpt-6.1-sol",
+  "defaultModel": "gpt-6.3-astra",
   "defaultReasoningEffort": "high",
   "defaultApi": "auto",
   "apiKeyFile": "/etc/sub-bot/openai.key",
@@ -79,15 +79,12 @@
       "workspaceRoots": ["./work"]
     },
     "coder": {
-      "model": "gpt-6.1-sol",
+      "model": "gpt-6.3-astra",
       "account": "work",
       "allowedAccounts": ["work", "proxy"],
       "llmMaxRetries": 1,
       "allowedModels": [
-        "gpt-6.1-sol",
-        "gpt-6-astra",
-        "gpt-6.2-astra",
-        "gpt-6.2-sol"
+        "gpt-6.3-astra"
       ],
       "reasoningEffort": "high",
       "workspaceRoots": [

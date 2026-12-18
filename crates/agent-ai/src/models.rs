@@ -110,6 +110,7 @@ pub fn effort_caps(provider_id: &str, model: &str) -> EffortCaps {
     } else {
         match m {
             "gpt-5.5" | "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" | "gpt-6-luna" | "gpt-6-sol" | "gpt-6.1-sol" | "gpt-6.1-terra" | "gpt-6.2-sol" => Some(Medium),
+            "gpt-6.3-astra" => Some(Xhigh),
             "gpt-5.1" | "gpt-5.2" | "gpt-5.4" | "gpt-5.4-mini" | "gpt-5.4-nano" => Some(Off),
             _ => None,
         }
@@ -119,6 +120,12 @@ pub fn effort_caps(provider_id: &str, model: &str) -> EffortCaps {
 
 pub fn allowed_efforts(caps: &EffortCaps) -> Vec<ThinkingLevel> {
     caps.levels[caps.levels.len().saturating_sub(3)..].to_vec()
+}
+
+/// 模型自带的优先默认推理强度：仅 gpt-6.3-astra 为 `xhigh`（按用户要求）。
+/// 会话层在调用方没有显式指定 `--effort` / `reasoningEffort` 时使用它，优先于 profile / 全局的 `reasoningEffort`。
+pub fn preferred_default_effort(provider_id: &str, model: &str) -> Option<ThinkingLevel> {
+    (provider_id == "openai" && base(model) == "gpt-6.3-astra").then_some(Xhigh)
 }
 
 /// 解析推理强度；有调整时记一次 warn。供会话/请求层（hub）使用，每次解析只应在这一层报告。
@@ -166,7 +173,7 @@ pub const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
 
 /// 模型的上下文窗口（输入 + 输出，token），用于自动压缩阈值。取保守值；profile 的 `contextWindow` 可覆盖。
 /// - Claude：已列出的 4.x / 5.x 都按 200k（1M 上下文需要 beta 头，这里不假定）；
-/// - gpt-6.2-astra / gpt-6.2-sol：1,050,000；其它 gpt-5.x / gpt-6.x：400k；
+/// - gpt-6.2-astra / gpt-6.2-sol / gpt-6.3-astra：1,050,000；其它 gpt-5.x / gpt-6.x：400k；
 /// - gpt-4.1：1M（按 1,000,000 计）；gpt-4o / o 系列：128k / 200k；
 /// - 其它（含 faux）：128k。
 pub fn context_window(provider_id: &str, model: &str) -> u64 {
@@ -174,7 +181,7 @@ pub fn context_window(provider_id: &str, model: &str) -> u64 {
     if provider_id == "anthropic" || m.starts_with("claude-") {
         return 200_000;
     }
-    if matches!(m, "gpt-6.2-astra" | "gpt-6.2-sol") {
+    if matches!(m, "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.3-astra") {
         return 1_050_000;
     }
     if m.starts_with("gpt-6") || m.starts_with("gpt-5") {
@@ -245,7 +252,7 @@ pub fn reasoning_support(model: &str) -> ReasoningSupport {
         "gpt-5.2" | "gpt-5.4" | "gpt-5.4-mini" | "gpt-5.4-nano" | "gpt-5.5" => ReasoningSupport::Levels(GPT52P),
         "gpt-5.2-codex" | "gpt-5.3-codex" => ReasoningSupport::Levels(CODEX),
         "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" | "gpt-6-sol" | "gpt-6-luna" | "gpt-6.1-terra" => ReasoningSupport::Levels(WITH_MAX),
-        "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6.2-astra" | "gpt-6.2-sol" => ReasoningSupport::Levels(FULL),
+        "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.3-astra" => ReasoningSupport::Levels(FULL),
         _ => ReasoningSupport::Unknown,
     }
 }
@@ -305,7 +312,7 @@ mod tests {
         assert_eq!(context_window("anthropic", "claude-opus-5-5"), 200_000);
         assert_eq!(context_window("anthropic", "claude-fable-5-1-20260101"), 200_000);
         assert_eq!(context_window("openai", "gpt-6.1-sol"), 400_000);
-        for model in ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-2026-11-17", "gpt-6.2-sol-2026-11-17"] {
+        for model in ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra-2026-11-17", "gpt-6.2-sol-2026-11-17", "gpt-6.3-astra", "gpt-6.3-astra-2026-12-11"] {
             assert_eq!(context_window("openai", model), 1_050_000);
         }
         assert_eq!(context_window("openai", "gpt-5-2025-08-07"), 400_000);
@@ -335,6 +342,7 @@ mod tests {
             ("gpt-6-astra", FULL, None),
             ("gpt-6.1-sol gpt-6.2-sol", FULL, Some(Medium)),
             ("gpt-6.2-astra", FULL, None),
+            ("gpt-6.3-astra", FULL, Some(Xhigh)),
             // o3：2026-11-02 实测只接受 low/medium/high（xhigh/max 返回 400）。
             ("o1 o3 o4-mini", O_SERIES, None),
             ("chat-latest", MEDIUM_ONLY, None),
@@ -422,6 +430,29 @@ mod tests {
         assert_eq!(allowed_efforts(&effort_caps("anthropic", "claude-sonnet-4-6")), [Medium, High, Max]);
         let caps = EffortCaps { levels: vec![Off, Minimal], mechanism: EffortMechanism::OpenAiEffort, default: None, max_output: None };
         assert_eq!(allowed_efforts(&caps), [Off, Minimal]);
+    }
+
+    #[test]
+    fn gpt_6_3_astra_defaults_to_xhigh() {
+        for model in ["gpt-6.3-astra", "gpt-6.3-astra-2026-12-11"] {
+            assert_eq!(reasoning_support(model), ReasoningSupport::Levels(FULL));
+            let caps = effort_caps("openai", model);
+            assert_eq!(caps.levels, FULL);
+            assert_eq!(allowed_efforts(&caps), [High, Xhigh, Max]);
+            assert_eq!(caps.default, Some(Xhigh));
+            assert_eq!(preferred_default_effort("openai", model), Some(Xhigh));
+            assert_eq!(context_window("openai", model), 1_050_000);
+            assert_eq!(default_api(model), crate::types::Api::Responses);
+            for level in [High, Xhigh, Max] {
+                let r = resolve_effort_quiet("openai", model, Some(level));
+                assert_eq!((r.effective, r.adjusted), (Some(level), None));
+            }
+        }
+        assert_eq!(preferred_default_effort("anthropic", "gpt-6.3-astra"), None);
+        for model in ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-astra"] {
+            assert_eq!(preferred_default_effort("openai", model), None, "{model}");
+        }
+        assert_eq!(preferred_default_effort("openai", "gpt-6.3-astra-healthcare"), None);
     }
 
     #[test]

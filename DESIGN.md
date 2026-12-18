@@ -63,7 +63,7 @@
 
 ## OpenAI 默认模型
 
-- `config::DEFAULT_OPENAI_MODEL = "gpt-6.1-sol"`（全局 `defaultModel` 默认值与 CLI 回退，不变），`DEFAULT_OPENAI_ALLOWED_MODELS = ["gpt-6.1-sol", "gpt-6-astra", "gpt-6.2-astra", "gpt-6.2-sol"]`。两个 GPT-6.2 型号使用 1,050,000 的上下文窗口，不改变最大输出设置。
+- `config::DEFAULT_OPENAI_MODEL = "gpt-6.3-astra"`（全局 `defaultModel` 默认值与 CLI 回退；v0.14.2 起），`DEFAULT_OPENAI_ALLOWED_MODELS = ["gpt-6.3-astra"]`。GPT-6.2 型号与 gpt-6.3-astra 使用 1,050,000 的上下文窗口，不改变最大输出设置。
 - `Config::fallback_for`（未发现配置文件或显式 `--no-config`）：provider 为 openai（或未指定且模型不是 `claude-*`）时 default profile 使用上述 `allowedModels`，构造内置配置的进程可将 `--model` 指定的其它模型加入自己的内置列表；anthropic/faux 不限制。`ask` 不修改服务端列表；加载文件时以配置的 `allowedModels` 为准。
 - `sub-bot models`：无 `--profile` 时按同 provider、设置了 `allowedModels` 的 profile 并集标记 `*`，JSON 增加 `allowed`。
 - 推理强度调整：hub 的 `SessionDynamic::apply_effort` 按 (模型, 请求值) 去重后 warn 一次；provider 内部用 `resolve_effort_quiet`（debug）。`session_run` span 在路由后重录 `model` / `reasoning_effort`。

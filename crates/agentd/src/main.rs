@@ -1023,7 +1023,9 @@ mod tests {
         let astra = profile(Some(&["gpt-6-astra"]));
         assert_eq!(allowed_by_profiles(&list, [("openai", &sol), ("openai", &astra), ("openai", &open)]), (vec![true, true, false, true], true));
         let defaults = profile(Some(config::DEFAULT_OPENAI_ALLOWED_MODELS));
-        assert_eq!(allowed_by_profiles(&list, [("openai", &defaults)]).0, [true, true, false, true]);
+        assert_eq!(allowed_by_profiles(&list, [("openai", &defaults)]).0, [false, false, false, true]);
+        let list63 = vec![model("openai", "gpt-6.3-astra"), model("openai", "gpt-6.2-astra"), model("anthropic", "claude-opus-5-5")];
+        assert_eq!(allowed_by_profiles(&list63, [("openai", &defaults)]).0, [true, false, true]);
         // 只有 anthropic profile 限制时 openai 模型不受影响。
         let claude = profile(Some(&["claude-sonnet*"]));
         assert_eq!(allowed_by_profiles(&list, [("anthropic", &claude)]), (vec![true, true, true, false], true));

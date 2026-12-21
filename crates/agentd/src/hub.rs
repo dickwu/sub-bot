@@ -2063,6 +2063,7 @@ pub(crate) mod tests {
         let client = &hub.config.clients[0];
         let h = hub.create_session(client, SessionRequest::default()).unwrap();
         assert_eq!(h.model(), crate::config::DEFAULT_CLAUDE_MODEL);
+        assert_eq!(h.model(), "claude-opus-5-6");
         assert_eq!(h.routing().deep_model.as_deref(), Some(crate::config::DEFAULT_CLAUDE_DEEP_MODEL));
         assert_eq!(h.routing().depth, Depth::Standard);
         let (mut hub, _) = claude_hub(vec![], |_| {});
@@ -2182,7 +2183,7 @@ pub(crate) mod tests {
         let catalog = vec!["claude-fable-5", "claude-fable-5-20260101", "claude-fable-5-1", "claude-opus-5-5"];
         let (hub, seen) = claude_hub(catalog, |p| p.deep_model = Some("latest:claude-fable".into()));
         let h = hub.create_session(&hub.config.clients[0], SessionRequest { depth: Some(Depth::Deep), ..Default::default() }).unwrap();
-        assert_eq!(h.model(), "claude-opus-5-5");
+        assert_eq!(h.model(), "claude-opus-5-6");
         assert_eq!(h.routing().deep_model.as_deref(), Some("latest:claude-fable"));
         prompt_and_wait(&h, "hello").await;
         assert_eq!(h.routing().model, "claude-fable-5-1");
@@ -2192,7 +2193,7 @@ pub(crate) mod tests {
         let (hub, _) = claude_hub(vec!["claude-opus-5-5"], |p| p.deep_model = Some("latest:claude-fable".into()));
         let h = hub.create_session(&hub.config.clients[0], SessionRequest { depth: Some(Depth::Deep), ..Default::default() }).unwrap();
         prompt_and_wait(&h, "hello").await;
-        assert_eq!(h.routing().model, "claude-opus-5-5");
+        assert_eq!(h.routing().model, "claude-opus-5-6");
         assert!(h.routing().reason.contains("no model matches latest:claude-fable"), "{}", h.routing().reason);
     }
 
@@ -2256,7 +2257,7 @@ pub(crate) mod tests {
         let (hub, _) = claude_hub(catalog, |p| p.deep_model = Some("latest:claude-fable".into()));
         let (capture, _guard) = capture();
         let h = hub.create_session(&hub.config.clients[0], SessionRequest { depth: Some(Depth::Deep), reasoning_effort: Some(ThinkingLevel::High), ..Default::default() }).unwrap();
-        assert_eq!(h.model(), "claude-opus-5-5");
+        assert_eq!(h.model(), "claude-opus-5-6");
         prompt_and_wait(&h, "hello").await;
         assert_eq!(h.routing().model, "claude-fable-5-1");
         let seen = capture.0.lock().unwrap().clone();

@@ -338,7 +338,10 @@ pub(super) fn official_prices() -> BTreeMap<String, ModelPrice> {
     insert(&mut m, "anthropic/claude-fable-5-2", 8.0, 40.0, 0.20, 10.0, 16.0, None);
     insert(&mut m, "anthropic/claude-fable-5-1", 10.0, 50.0, 0.25, 12.50, 20.0, None);
     insert(&mut m, "anthropic/claude-opus-5-5", 4.0, 20.0, 0.20, 5.0, 8.0, None);
+    // models.dev (2026-12-21): same rates as the 5-5 models; 1h write derived like 5-5 (1.6x the 5m write).
+    insert(&mut m, "anthropic/claude-opus-5-6", 4.0, 20.0, 0.20, 5.0, 8.0, None);
     insert(&mut m, "anthropic/claude-sonnet-5-5", 2.0, 10.0, 0.10, 2.50, 4.0, None);
+    insert(&mut m, "anthropic/claude-sonnet-5-6", 2.0, 10.0, 0.10, 2.50, 4.0, None);
     // Haiku 5.5 has a listed long-context tier for prompts over 100,000 tokens.
     let mut haiku = ModelPrice {
         input: 0.10,

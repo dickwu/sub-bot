@@ -494,6 +494,20 @@ fn missing_usage_dir_builds_empty_report() {
     assert_eq!(report.groups.len(), 0);
 }
 
+#[test]
+fn claude_5_6_builtin_prices_match_5_5() {
+    let builtins = prices::official_prices();
+    for (new, old) in [("claude-opus-5-6", "claude-opus-5-5"), ("claude-sonnet-5-6", "claude-sonnet-5-5")] {
+        let n = prices::lookup(&builtins, "anthropic", new).expect(new);
+        let o = prices::lookup(&builtins, "anthropic", old).expect(old);
+        assert_eq!(n.0, format!("anthropic/{new}"));
+        assert_eq!(n.1, o.1, "{new}");
+    }
+    let opus = prices::lookup(&builtins, "anthropic", "claude-opus-5-6-20261221").unwrap();
+    assert_eq!((opus.0, opus.1.input, opus.1.output), ("anthropic/claude-opus-5-6", 4.0, 20.0));
+    assert!(prices::lookup(&builtins, "anthropic", "claude-opus-5-5").is_some());
+}
+
 fn with_live(pricing: &PricingConfig, feed: &[u8]) -> PriceBook {
     let builtins = prices::official_prices();
     let rows = parse_models_dev(feed)

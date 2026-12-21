@@ -659,7 +659,7 @@ pub const DEFAULT_OPENAI_MODEL: &str = "gpt-6.3-astra";
 pub const DEFAULT_OPENAI_ALLOWED_MODELS: &[&str] = &["gpt-6.3-astra"];
 
 /// provider=anthropic 且没有配置/请求模型时使用的默认 Claude 模型。
-pub const DEFAULT_CLAUDE_MODEL: &str = "claude-opus-5-5";
+pub const DEFAULT_CLAUDE_MODEL: &str = "claude-opus-5-6";
 /// anthropic profile 的默认深度模型（固定版本；需要跟随最新版时显式配置 `latest:claude-fable`）。
 pub const DEFAULT_CLAUDE_DEEP_MODEL: &str = "claude-fable-5-1";
 

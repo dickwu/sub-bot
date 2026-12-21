@@ -40,7 +40,7 @@
 - 可选 `providers.<id>.baseUrl`；`OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` 环境变量优先于配置。
 - 选择顺序：会话 JSON `provider` > profile `provider` > 有效模型名以 `claude-` 开头时推断 Anthropic > 默认 provider。默认 provider 为显式 `--provider`（或 `SUB_BOT_PROVIDER`）> `defaultProvider` > `openai`。`run` / `rpc` / `ask` 的显式 `--provider` 也作为会话覆盖；已有 sessionId 的 ask 继续原会话。
 - 启动必须能加载默认 provider 与全局默认模型推断出的 provider 的默认账号，以及每个 profile 解析出的 provider 下 profile 自己的账号（`account`，未写时为该 provider 的 `defaultAccount`）；缺少 key 即安全失败。只经由 profile 以命名 `account` 使用的 provider 不要求其默认账号。其它账号（其它 provider 声明了来源的 default 账号、未被 profile 引用的命名账号）加载失败只 warn 并上报 `account_unavailable`，无来源的 default 账号直接跳过。后续会话选择未加载 provider 返回 400，并提示配置来源；`faux` 始终可用。多账号见「同一 provider 多账号」。
-- 未指定模型的 anthropic 会话默认用 `claude-opus-5-5`；`deepModel`（默认固定 `claude-fable-5-1`）/ `autoRoute` / `routerModel` 控制 standard / deep / auto 路由，见「动态推理强度与模型路由」。
+- 未指定模型的 anthropic 会话默认用 `claude-opus-5-6`（v0.14.4 起）；`deepModel`（默认固定 `claude-fable-5-1`）/ `autoRoute` / `routerModel` 控制 standard / deep / auto 路由，见「动态推理强度与模型路由」。
 - `api` / `defaultApi` 仅用于 OpenAI。Anthropic 按模型选择 adaptive effort、effort + extended-thinking budget 或纯 budget，详见「模型与推理强度」。
 
 `sub-bot models --json` 与 `GET /v1/models` 合并所有已加载 provider 的目录（每个 provider 查其默认账号），每个模型都有 `provider` 与 `account` 字段。`models --provider anthropic` / `/v1/models?provider=anthropic` 只查询指定 provider；对话模型 / 日期快照过滤仅作用于 OpenAI，`--all` / `?all=true` 关闭过滤。`/v1/profiles` 返回每个 profile 解析后的 provider。LLM issue 的 scope 包含 provider，所有加载的 key 都加入 reporter 脱敏列表。
@@ -634,7 +634,7 @@ sub-bot ask --effort high "解释这个仓库"
 
 ### Claude 模型路由（depth）
 
-- **默认模型**：provider 为 anthropic 且请求和 profile 都没有指定模型时使用 `claude-opus-5-5`；`providers.anthropic.defaultModel` 可覆盖，profile `model` 再覆盖它（全局 `defaultModel` 本身是 `claude-*` 时也视为已配置）。
+- **默认模型**：provider 为 anthropic 且请求和 profile 都没有指定模型时使用 `claude-opus-5-6`（v0.14.4 起）；`providers.anthropic.defaultModel` 可覆盖，profile `model` 再覆盖它（全局 `defaultModel` 本身是 `claude-*` 时也视为已配置）。
 - **profile 字段**：`deepModel`（anthropic profile 默认**固定**为 `claude-fable-5-1`，不会自动跟随新版本）、`autoRoute`（默认 false）、`routerModel`（默认 = profile 基础模型）。想跟随最新版可写 `"deepModel": "latest:claude-fable"`：在 provider 模型目录（Hub 缓存，最多每 10 分钟刷新）中取该前缀下版本号最新的 id（`claude-fable-5-1` > `claude-fable-5`；同版本存在无日期 id 时忽略 `-20260101` 这类快照），记 `deep model alias resolved` 日志；解析失败时使用基础模型并在 `routing.reason` 中说明原因。
 - **depth**：`standard`（基础模型）| `deep`（deepModel）| `auto`（分类器决定）。默认 `autoRoute ? auto : standard`。可在 `POST /v1/sessions`、`/v1/chat`（顶层或 `session` 内）、首个 prompt 之前的 `PATCH /v1/sessions/{id}`、`POST .../prompt`（仅首个）、`ask --deep` / `ask --depth <d>`、`rpc --depth <d>` / `run --depth <d>`、RPC `prompt` 的 `depth`（仅首个）中指定。路由在创建会话或**第一次 prompt** 时决定，之后**不会重新路由**；首个 prompt 之后再给 depth 返回 409（RPC 返回 `success:false`）。
 - **优先级**：调用方显式 `model` 总是胜出（depth 被忽略，reason `explicit model`）> depth。
@@ -1419,7 +1419,9 @@ sub-bot pricing --refresh --json               # 强制尝试刷新；JSON 只�
   - `claude-fable-5-2`：input 8，5m write 10，1h write 16，cache read 0.20，output 40
   - `claude-fable-5-1`：input 10，5m write 12.50，1h write 20，cache read 0.25，output 50
   - `claude-opus-5-5`：input 4，5m write 5，1h write 8，cache read 0.20，output 20
+  - `claude-opus-5-6`：同 `claude-opus-5-5`（models.dev，2026-12-21）
   - `claude-sonnet-5-5`：input 2，5m write 2.50，1h write 4，cache read 0.10，output 10
+  - `claude-sonnet-5-6`：同 `claude-sonnet-5-5`（models.dev，2026-12-21）
   - `claude-haiku-5-5`：prompt ≤100,000 时 input 0.10，5m 0.125，1h 0.20，cache read 0.01，output 0.50；**超过** 100,000 时 input 0.50，5m 0.625，1h 1，cache read 0.05，output 2.50（整次请求用高档）
 - OpenAI：<https://developers.openai.com/api/docs/pricing>（`https://openai.com/api/pricing` 是商务席位价，不是 API token 价）
   - `gpt-6.1-sol`：短上下文 input 2，cached input 0.10，output 10，30m write 2.50，12h write 5；**超过** 272,000 input tokens 时 input 4，cached 0.20，output 15，30m 5，12h 10

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.4] - 2026-12-21
+
+- Added Claude Opus 5.6 and Sonnet 5.6 (`claude-opus-5-6`, `claude-sonnet-5-6`): adaptive-thinking efforts `low, medium, high, xhigh, max`; default effort `medium` for Opus 5.6 (like Opus 5.5) and `high` for Sonnet 5.6 (like Sonnet 5.5). The built-in Claude context window stays the conservative 200k used for all Claude models.
+- The default Claude model is now `claude-opus-5-6` (`DEFAULT_CLAUDE_MODEL`). Existing config files keep their own profile `model` / `providers.anthropic.defaultModel`.
+- Added builtin prices from models.dev for `anthropic/claude-opus-5-6` (same as Opus 5.5) and `anthropic/claude-sonnet-5-6` (same as Sonnet 5.5). Opus 5.5 / Sonnet 5.5 metadata and prices are kept for historical usage.
+- Dependencies: `cargo update` (tokio 1.55.0, libc 0.2.192, block-buffer 0.12.3, smallvec 1.16.7).
+
 ## [0.14.3] - 2026-12-18
 
 - Added GPT-6.3 Astra (`gpt-6.3-astra`): reasoning efforts `low, medium, high, xhigh, max`, 1,050,000-token context window, and builtin prices from models.dev (`8 / 40 / 0.4 / 10`, long context `16 / 60 / 0.8 / 20`).

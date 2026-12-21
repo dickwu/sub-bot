@@ -80,8 +80,8 @@ pub fn effort_caps(provider_id: &str, model: &str) -> EffortCaps {
     if provider_id == "anthropic" {
         let m = m.rsplit_once('-').filter(|(_, date)| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit())).map_or(m, |(name, _)| name);
         let (levels, mechanism, max_output) = match m {
-            "claude-fable-5-1" | "claude-mythos-5-1" | "claude-fable-5" | "claude-mythos-5" | "claude-opus-5-5" | "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-sonnet-5-5"
-            | "claude-sonnet-5" | "claude-haiku-5-5" => (FULL, AnthropicAdaptiveEffort, 128000),
+            "claude-fable-5-1" | "claude-mythos-5-1" | "claude-fable-5" | "claude-mythos-5" | "claude-opus-5-6" | "claude-opus-5-5" | "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7"
+            | "claude-sonnet-5-6" | "claude-sonnet-5-5" | "claude-sonnet-5" | "claude-haiku-5-5" => (FULL, AnthropicAdaptiveEffort, 128000),
             "claude-opus-4-6" | "claude-sonnet-4-6" | "claude-mythos-preview" => (NO_XHIGH, AnthropicAdaptiveEffort, 128000),
             "claude-opus-4-5" => (O_SERIES, AnthropicEffortWithBudget, 64000),
             "claude-sonnet-4-5" | "claude-haiku-4-5" => (O_SERIES, AnthropicBudgetOnly, 64000),
@@ -89,7 +89,7 @@ pub fn effort_caps(provider_id: &str, model: &str) -> EffortCaps {
         };
         let default = if levels.is_empty() {
             None
-        } else if matches!(m, "claude-opus-5-5" | "claude-haiku-5-5") {
+        } else if matches!(m, "claude-opus-5-6" | "claude-opus-5-5" | "claude-haiku-5-5") {
             Some(Medium)
         } else {
             Some(High)
@@ -358,7 +358,7 @@ mod tests {
         }
         for (models, levels, mechanism, max_output) in [
             (
-                "claude-fable-5-1 claude-mythos-5-1 claude-fable-5 claude-mythos-5 claude-opus-5-5 claude-opus-5 claude-opus-4-8 claude-opus-4-7 claude-sonnet-5-5 claude-sonnet-5 claude-haiku-5-5",
+                "claude-fable-5-1 claude-mythos-5-1 claude-fable-5 claude-mythos-5 claude-opus-5-6 claude-opus-5-5 claude-opus-5 claude-opus-4-8 claude-opus-4-7 claude-sonnet-5-6 claude-sonnet-5-5 claude-sonnet-5 claude-haiku-5-5",
                 FULL,
                 EffortMechanism::AnthropicAdaptiveEffort,
                 128000,
@@ -373,7 +373,7 @@ mod tests {
                     assert_eq!(caps.levels, levels, "{id}");
                     assert_eq!(caps.mechanism, mechanism);
                     assert_eq!(caps.max_output, Some(max_output));
-                    assert_eq!(caps.default, Some(if matches!(model, "claude-opus-5-5" | "claude-haiku-5-5") { Medium } else { High }));
+                    assert_eq!(caps.default, Some(if matches!(model, "claude-opus-5-6" | "claude-opus-5-5" | "claude-haiku-5-5") { Medium } else { High }));
                     let info = info_for(id, Some("anthropic".into()), None);
                     assert_eq!(info.reasoning_efforts, levels);
                     assert_eq!(info.allowed_efforts, allowed_efforts(&caps));
@@ -453,6 +453,24 @@ mod tests {
             assert_eq!(preferred_default_effort("openai", model), None, "{model}");
         }
         assert_eq!(preferred_default_effort("openai", "gpt-6.3-astra-healthcare"), None);
+    }
+
+    #[test]
+    fn claude_5_6_models() {
+        for (model, default) in [("claude-opus-5-6", Medium), ("claude-sonnet-5-6", High)] {
+            for id in [model.to_string(), format!("{model}-20261221")] {
+                let caps = effort_caps("anthropic", &id);
+                assert_eq!(caps.levels, FULL, "{id}");
+                assert_eq!(caps.mechanism, EffortMechanism::AnthropicAdaptiveEffort);
+                assert_eq!(allowed_efforts(&caps), [High, Xhigh, Max]);
+                assert_eq!(caps.default, Some(default), "{id}");
+                assert_eq!(caps.max_output, Some(128000));
+                assert_eq!(context_window("anthropic", &id), 200_000);
+                for level in [High, Xhigh, Max] {
+                    assert_eq!(resolve_effort_quiet("anthropic", &id, Some(level)).effective, Some(level));
+                }
+            }
+        }
     }
 
     #[test]

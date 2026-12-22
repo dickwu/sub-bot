@@ -17,10 +17,16 @@ mod accounts;
 mod approval_tests;
 mod approvals;
 mod ask;
+#[cfg(test)]
+mod chat_stream_tests;
+#[cfg(test)]
+mod cli_timeout_tests;
 mod compaction;
 mod config;
 mod http;
 mod hub;
+#[cfg(test)]
+mod hung_fs_tests;
 pub mod issues;
 mod keys;
 mod local;
@@ -462,8 +468,18 @@ fn resolve_cli_config(cli: &Cli, source: Option<ValueSource>) -> anyhow::Result<
     )
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+/// 退出时最多再等这么久，让仍在执行的阻塞操作（例如工具写文件）完成。
+const BLOCKING_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let result = runtime.block_on(run());
+    // 卡住的系统调用和等待终端输入的读取都无法取消；直接丢弃 runtime 会一直等到它们返回，进程就退不出去
+    runtime.shutdown_timeout(BLOCKING_SHUTDOWN_TIMEOUT);
+    result
+}
+
+async fn run() -> anyhow::Result<()> {
     let mut command = Cli::command();
     let mut matches = command.get_matches_mut();
     let config_source = matches.value_source("config");
@@ -491,7 +507,8 @@ async fn main() -> anyhow::Result<()> {
             return Err(error);
         }
     };
-    selection.log();
+    // 这几个命令的输出直接给人或脚本看，选了哪个配置只在排查问题时有用
+    selection.log(matches!(cli.cmd, Cmd::Ask(_) | Cmd::Turns(_) | Cmd::Usage(_) | Cmd::Pricing(_)));
     let config_path = selection.path();
     match &cli.cmd {
         Cmd::Keys { command } => return keys::run(&cli, command, config_path),
@@ -704,7 +721,7 @@ async fn main() -> anyhow::Result<()> {
                     Ok(AgentEvent::MessageEnd { message: Message::Assistant(a) }) => {
                         turn_count += 1;
                         tool_calls += a.tool_calls().len();
-                        add_usage(&mut total, &a.usage);
+                        total += &a.usage;
                         if a.api.is_some() || session.agent.config.provider.id() == "anthropic" {
                             used = Some((a.api, a.reasoning_effort));
                         }
@@ -739,10 +756,10 @@ async fn main() -> anyhow::Result<()> {
                     None => (hub.effective_api(&session.agent.config).to_string(), session.agent.config.reasoning.get()),
                 };
                 if let Some(u) = &session.routing().usage {
-                    add_usage(&mut total, u);
+                    total += u;
                 }
                 // 压缩摘要调用的用量也计入 totalUsage
-                add_usage(&mut total, &session.hooks.compaction_usage());
+                total += &session.hooks.compaction_usage();
                 // account：最后一次调用实际使用的账号（failover 后可能不同于会话账号）
                 let account = last.account.clone().unwrap_or_else(|| session.account.clone());
                 let mut out = serde_json::json!({"sessionId": session.id, "cwd": session.cwd, "sessionRoot": session.session_root, "persisted": persisted, "resumed": resume.is_some(), "model": session.model(), "account": account, "api": api, "text": last.text(), "stopReason": last.stop_reason, "turns": turn_count, "toolCalls": tool_calls, "usage": last.usage, "totalUsage": total, "error": last.error_message});
@@ -812,15 +829,6 @@ fn resume_session(hub: &std::sync::Arc<hub::Hub>, client: &config::Client, id: &
     let dir = hub.client_session_dir(&client.name).ok_or_else(|| anyhow::anyhow!("session persistence is disabled (--no-persist-sessions / persistSessions: false); cannot resume"))?;
     anyhow::ensure!(agent_session::valid_id(id), "invalid session id '{id}' (expected a UUID)");
     hub.load_persisted(client, id)?.ok_or_else(|| anyhow::anyhow!("session {id} not found in {}", dir.display()))
-}
-
-fn add_usage(total: &mut agent_ai::Usage, u: &agent_ai::Usage) {
-    total.input += u.input;
-    total.output += u.output;
-    total.cache_read += u.cache_read;
-    total.cache_write += u.cache_write;
-    total.reasoning += u.reasoning;
-    total.total_tokens += u.total_tokens;
 }
 
 /// 每个模型是否被 profile 的 allowedModels 允许：只看与模型同 provider 且设置了 allowedModels 的 profile，任一允许即 true；

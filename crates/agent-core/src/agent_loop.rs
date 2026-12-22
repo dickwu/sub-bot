@@ -20,9 +20,9 @@ pub type BeforeRun = Arc<dyn Fn(Vec<Message>, Emit) -> futures::future::BoxFutur
 pub trait ContextHooks: Send + Sync {
     /// 每条消息加入上下文后同步调用（用户消息、助手消息、工具结果），用于增量持久化。
     fn on_message(&self, _message: &Message) {}
-    /// 每次模型调用之前调用，参数是当前上下文快照；返回 Some 时用它替换上下文（压缩）。
+    /// 每次模型调用之前调用，参数是当前上下文快照（即将发送的那一份）；返回 Some 时用它替换上下文（压缩）。
     /// 取消时应尽快返回 None；返回 None 表示不修改。
-    fn before_call(&self, _context: Vec<Message>, _emit: Emit, _cancel: CancellationToken) -> futures::future::BoxFuture<'_, Option<Vec<Message>>> {
+    fn before_call<'a>(&'a self, _context: &'a [Message], _emit: Emit, _cancel: CancellationToken) -> futures::future::BoxFuture<'a, Option<Vec<Message>>> {
         Box::pin(async { None })
     }
 }
@@ -298,22 +298,24 @@ enum TurnLimit {
 }
 
 async fn stream_assistant(context: &Mutex<Vec<Message>>, cfg: &LoopConfig, cancel: CancellationToken, emit: &Emit, with_tools: bool) -> AssistantMessage {
+    // 长会话的上下文可能有数 MB：钩子和请求共用同一份快照，每次调用只复制一次
+    let mut messages = context.lock().unwrap().clone();
     if let Some(hooks) = &cfg.hooks {
-        let snapshot = context.lock().unwrap().clone();
         let replaced = tokio::select! {
             biased;
             _ = cancel.cancelled() => None,
-            r = hooks.before_call(snapshot, emit.clone(), cancel.clone()) => r,
+            r = hooks.before_call(&messages, emit.clone(), cancel.clone()) => r,
         };
         if let Some(compacted) = replaced {
-            *context.lock().unwrap() = compacted;
+            *context.lock().unwrap() = compacted.clone();
+            messages = compacted;
         }
     }
     let model = cfg.model.get();
     let req = Request {
         model: model.clone(),
         system_prompt: cfg.system_prompt.clone(),
-        messages: context.lock().unwrap().clone(),
+        messages,
         tools: if with_tools { cfg.tools.iter().map(|t| t.spec()).collect() } else { vec![] },
         reasoning: cfg.reasoning.get(),
         raw_effort: false,
@@ -576,7 +578,7 @@ mod tests {
         fn on_message(&self, m: &Message) {
             self.persisted.lock().unwrap().push(m.clone());
         }
-        fn before_call(&self, context: Vec<Message>, _emit: Emit, _cancel: CancellationToken) -> futures::future::BoxFuture<'_, Option<Vec<Message>>> {
+        fn before_call<'a>(&'a self, context: &'a [Message], _emit: Emit, _cancel: CancellationToken) -> futures::future::BoxFuture<'a, Option<Vec<Message>>> {
             let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
             Box::pin(async move { first.then(|| vec![Message::user_text("SUMMARY"), context.last().unwrap().clone()]) })
         }

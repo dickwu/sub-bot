@@ -128,17 +128,8 @@ pub fn preferred_default_effort(provider_id: &str, model: &str) -> Option<Thinki
     (provider_id == "openai" && base(model) == "gpt-6.3-astra").then_some(Xhigh)
 }
 
-/// 解析推理强度；有调整时记一次 warn。供会话/请求层（hub）使用，每次解析只应在这一层报告。
+/// 解析推理强度。调整只记 debug：会话层（hub）与 provider 构造请求时都会解析，由会话层负责 warn 一次。
 pub fn resolve_effort(provider_id: &str, model: &str, requested: Option<ThinkingLevel>) -> EffortResolution {
-    let result = resolve_effort_quiet(provider_id, model, requested);
-    if let Some(reason) = &result.adjusted {
-        tracing::warn!(provider = provider_id, model, requested = ?requested, effective = ?result.effective, reason, "reasoning effort adjusted");
-    }
-    result
-}
-
-/// 与 [`resolve_effort`] 结果相同，但调整只记 debug。provider 构造请求时的二次解析用它，避免与 hub 重复 warn。
-pub fn resolve_effort_quiet(provider_id: &str, model: &str, requested: Option<ThinkingLevel>) -> EffortResolution {
     let result = resolve_effort_inner(provider_id, model, requested);
     if let Some(reason) = &result.adjusted {
         tracing::debug!(provider = provider_id, model, requested = ?requested, effective = ?result.effective, reason, "reasoning effort adjusted (request)");
@@ -444,7 +435,7 @@ mod tests {
             assert_eq!(context_window("openai", model), 1_050_000);
             assert_eq!(default_api(model), crate::types::Api::Responses);
             for level in [High, Xhigh, Max] {
-                let r = resolve_effort_quiet("openai", model, Some(level));
+                let r = resolve_effort("openai", model, Some(level));
                 assert_eq!((r.effective, r.adjusted), (Some(level), None));
             }
         }
@@ -467,7 +458,7 @@ mod tests {
                 assert_eq!(caps.max_output, Some(128000));
                 assert_eq!(context_window("anthropic", &id), 200_000);
                 for level in [High, Xhigh, Max] {
-                    assert_eq!(resolve_effort_quiet("anthropic", &id, Some(level)).effective, Some(level));
+                    assert_eq!(resolve_effort("anthropic", &id, Some(level)).effective, Some(level));
                 }
             }
         }

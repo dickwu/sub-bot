@@ -127,7 +127,7 @@ curl -X DELETE "localhost:7878/v1/sessions/$SID?purge=true" -H "Authorization: B
 ```
 
 - 列表合并内存会话与磁盘会话（按 ID 去重，内存优先），按 `updatedAt` 倒序，`limit` 默认 50（1–1000）；时间为 Unix 毫秒，磁盘会话的 `updatedAt` 是文件修改时间，`messageCount` 是当前上下文（压缩后）的消息数。列表只读文件，不会加载会话；旧文件的 `sessionRoot` 在首次恢复前可能为 `null`。
-- `DELETE` 默认只删内存会话（运行中会被中止），JSONL 保留，之后按 ID 仍可恢复；只在磁盘上的会话也返回 200（`inMemory:false`）。`?purge=true` 同时删除 JSONL（之后 404）。
+- `DELETE` 默认只删内存会话，JSONL 保留，之后按 ID 仍可恢复；运行中的会话会被中止，写完最后的消息之后才返回（最多等 2 秒）；只在磁盘上的会话也返回 200（`inMemory:false`）。`?purge=true` 同时删除 JSONL（之后 404）。
 
 ## 上下文压缩
 
@@ -177,7 +177,7 @@ curl -X POST localhost:7878/v1/sessions/$SID/compact -H "Authorization: Bearer $
 {"id":"9","type":"compact","instructions":"重点保留失败测试的信息"}
 ```
 
-请求体可省略。会话正在运行 ⇒ **409**（RPC 为 `success:false`）；没有可压缩的内容 ⇒ 200 `{"compacted":false,…}`；摘要调用失败 ⇒ **502**（上下文不变）。手动压缩期间会话视为运行中：新消息排队，压缩结束后按顺序执行。有工具调用在等待审批时会话也在运行中，所以手动压缩同样返回 409；自动压缩只在模型调用之前进行，不会与审批等待或工具执行重叠。
+请求体可省略。会话正在运行 ⇒ **409**（RPC 为 `success:false`）；没有可压缩的内容 ⇒ 200 `{"compacted":false,…}`；摘要调用失败 ⇒ **502**（上下文不变）。手动压缩期间会话视为运行中：新消息排队，压缩结束后按顺序执行（会话在此期间被删除或服务关机时不再执行）。有工具调用在等待审批时会话也在运行中，所以手动压缩同样返回 409；自动压缩只在模型调用之前进行，不会与审批等待或工具执行重叠。
 
 ### 事件与日志
 
@@ -193,7 +193,7 @@ SSE、RPC、`ask --json` 的事件流上：
 
 ## LLM 重试与进度
 
-OpenAI Responses / Chat Completions 与 Anthropic Messages 遇到**瞬时**故障时自动重试：连接 / 请求错误、读取响应体出错、流空闲超时、响应头超时（120 秒）、流提前结束（没有 `finish_reason` / `response.completed` / `message_stop`）、HTTP 408/429/5xx，以及 Anthropic 流内的 `overloaded_error` / `api_error`（及 `rate_limit_error`）。其它 4xx（400/401/403/404 …）从不重试；`probe-efforts` 的原样探测也不重试。
+OpenAI Responses / Chat Completions 与 Anthropic Messages 遇到**瞬时**故障时自动重试：连接 / 请求错误、读取响应体出错、流空闲超时、响应头超时（120 秒）、流提前结束（没有 `finish_reason` / `response.completed` / `message_stop`）、HTTP 408/429/5xx，以及流内的服务端故障：Anthropic 的 `overloaded_error` / `api_error` / `rate_limit_error`，OpenAI 的 `server_error` / `server_is_overloaded` / `rate_limit_exceeded` / `slow_down`。其它 4xx（400/401/403/404 …）和其它流内错误（额度用尽、请求无效等）从不重试；`probe-efforts` 的原样探测也不重试。是否重试只看状态码，错误响应体最多等 10 秒。
 重试次数 `llmMaxRetries`：请求（`session.llmMaxRetries`，0..=20）> profile > 全局（默认 3 次额外尝试，0 禁用）。CLI：`run` / `ask` / `rpc` 的 `--llm-max-retries N`。退避从 1 秒指数增长，加 0–250ms jitter，上限 30 秒；服务端 `Retry-After`（秒或 HTTP-date，先限制到最多 60 秒）作为最短等待时间。abort 会立即取消请求或等待。
 
 **已流出工具调用后也会重试（v0.10.6）**：工具只在整条助手消息成功结束（`Done`）后才执行，所以重放是安全的——被丢弃尝试里流出的文本、thinking（及其签名）、工具调用 delta 都不会执行、不会持久化，重试也不消耗回合（`maxTurns`），压缩检查（`before_call`）每次模型调用只做一次。以前只要发出过工具调用事件就不再重试，长时间推理后的断流会直接失败。
@@ -209,7 +209,7 @@ SSE / JSONL / RPC 消费者收到 `message_retry` 时必须丢弃当前未完成
 - `discardedToolCalls`：被丢弃尝试里已经流出的工具调用数（从未执行）。
 - 内置消费者都会重置：`/v1/chat` 非流式超时返回的部分文本只去掉被重试的那条消息，`sub-bot ask` 文本模式在终端里换行并在 stderr 提示 `[retry n/m] kind: reason; partial output above is discarded, replaying`，输出到管道 / 文件时按消息缓冲，stdout 里不会出现重复文本。
 
-日志：每次重试一条 WARN（`provider`、`model`、`attempt`/`max_retries`、`kind`、`delay_ms`、`bytes_received`、`secs_since_last_byte`、`discarded_tool_calls`，会话 span 带 `session_id`）；重试后成功一条 INFO（`attempts`）；重试用尽一条 ERROR。每次重试产生 warn `llm_retry` issue（details：`attempt`、`maxRetries`、`kind`、`delayMs`、`discardedToolCalls`），最终失败仍产生 `llm_*` issue。
+日志：每次重试一条 WARN（`provider`、`model`、`attempt`/`max_retries`、`kind`、`delay_ms`、`bytes_received`、`secs_since_last_byte`、`discarded_tool_calls`，会话 span 带 `session_id`；网络错误另带 `cause`，即已脱敏的底层错误链，例如连接是被重置还是保活超时）；重试后成功一条 INFO（`attempts`）；重试用尽一条 ERROR（同样带 `cause`）。每次重试产生 warn `llm_retry` issue（details：`attempt`、`maxRetries`、`kind`、`delayMs`、`discardedToolCalls`），最终失败仍产生 `llm_*` issue。
 
 ### 流空闲超时（streamIdleTimeoutSecs）
 
@@ -220,7 +220,7 @@ SSE / JSONL / RPC 消费者收到 `message_retry` 时必须丢弃当前未完成
 - CLI：`run` / `ask` / `rpc` 的 `--stream-idle-timeout-secs N`（新会话）；`serve --stream-idle-timeout-secs N` 覆盖配置里的全局值。
 - 请求级 `streamIdleTimeoutSecs` / `llmMaxRetries` 与 `maxTurns` 一样写进会话文件，恢复后的会话沿用创建时的值（`run --resume` / `rpc --resume` / `ask --session` 再传这两个参数会报错）。会话视图（`POST/GET /v1/sessions`）和 `GET /v1/profiles` 显示实际生效的 `streamIdleTimeoutSecs` / `llmMaxRetries`。
 - 其它上限：LLM 流式请求本身没有总超时（只有 30 秒连接超时、120 秒等响应头和空闲超时）。profile 的 `runTimeoutSecs` 比空闲超时短时，创建会话记 WARN。`/v1/chat` 的 `chatTimeoutSecs`（默认仍为 900 秒）限制的是**整次运行**，同步和 `async:true` 都受它约束（`stream:true` 不受）；长时间的编码任务请在请求里传更大的 `timeoutSecs`（不设上限）或调大 `chatTimeoutSecs`。`sub-bot ask --timeout` 默认仍为 3600 秒，可按需加大。
-- 连接保活：LLM 客户端开启 TCP keepalive（空闲 30 秒后开始探测，每 10 秒一次，最多 5 次），避免 NAT / 防火墙静默断开长时间无输出的连接，也更快发现死连接。TLS ALPN 只协商 http/1.1，因此没有 HTTP/2 PING。
+- 连接保活：所有出站连接（LLM、MCP HTTP、工具、webhook、`ask`）开启 TCP keepalive：空闲 15 秒后开始探测，每 15 秒一次，连续 5 次无应答（共 90 秒）才判定连接已死。这避免 NAT / 防火墙静默断开长时间无输出的连接，短暂断网也不会中断正在思考的模型。Linux 上 `TCP_USER_TIMEOUT` 同样设为 90 秒（HTTP 库默认 30 秒，会抢先断开连接）。TLS ALPN 只协商 http/1.1，因此没有 HTTP/2 PING。
 
 `task.progress` 不发送空白助手文本（工具执行进度仍保留）。Webhook 的 `Retry-After` 同时支持秒和 HTTP-date，过去日期按 0 秒处理，最长等待 60 秒。
 
@@ -459,7 +459,7 @@ macOS 和 Linux 的查找顺序相同：
 3. 一个默认路径：`$XDG_CONFIG_HOME/sub-bot/sub-bot.json`（仅当 `XDG_CONFIG_HOME` 是绝对路径），否则是 `~/.config/sub-bot/sub-bot.json`（优先绝对的 `HOME`，否则用系统记录的 home）。不搜索当前目录；如果选了 XDG 路径但文件不存在，不再查 `~/.config`；
 4. 仅当没有指定文件且默认文件不存在（或无法确定默认路径）时，使用内置 `default` profile。
 
-这是从**磁盘**读取配置，不读取运行中服务的配置状态。如果终端里的 XDG 路径和 LaunchAgent 固定的 `--config` 不同，请给 CLI 传入同一绝对路径。显式或环境变量指定的文件必须存在；选中的文件若不可读、不是普通文件、是悬空链接、JSON 损坏或未通过当前命令的校验，报错退出，不回退。INFO 日志 `configuration selected` 在 stderr 标明 `config_source`（`explicit` / `env` / `default-path` / `built-in`）及路径或回退原因，不影响 stdout 的 JSON / RPC 输出。
+这是从**磁盘**读取配置，不读取运行中服务的配置状态。如果终端里的 XDG 路径和 LaunchAgent 固定的 `--config` 不同，请给 CLI 传入同一绝对路径。显式或环境变量指定的文件必须存在；选中的文件若不可读、不是普通文件、是悬空链接、JSON 损坏或未通过当前命令的校验，报错退出，不回退。日志 `configuration selected` 在 stderr 标明 `config_source`（`explicit` / `env` / `default-path` / `built-in`）及路径或回退原因，不影响 stdout 的 JSON / RPC 输出。`ask` / `turns` / `usage` / `pricing` 经常被脚本调用，这条日志是 DEBUG（用 `--log-level debug` 查看；设置了 `RUST_LOG` 时以它为准），其它命令是 INFO。
 
 `--no-config` 跳过 `SUB_BOT_CONFIG` 和默认路径，强制使用内置配置；不能与显式 `--config` 同用。它不会禁用模型、key、token 等其它环境变量，也不会隔离存储目录。`hash-token`、`keys set` / `keys delete`、`--help` / `--version` 不读取配置，可在文件损坏时用于诊断和修复。
 
@@ -698,7 +698,7 @@ sub-bot ask --effort high "解释这个仓库"
 | `PATCH /v1/sessions/{id}` | `{reasoningEffort?, depth?, maxTurns?}`：maxTurns 立即调整回合上限（见「回合预算（maxTurns）」）；修改推理强度（下一次模型调用生效，运行中也可）；depth 仅在第一次 prompt 之前（否则 409）；不接受 `cwd`。返回 200 + 会话视图 |
 | `DELETE /v1/sessions/{id}?purge=` | 删除自己的内存会话并中止运行，返回 `{"deleted":true, "inMemory":bool, "purged":bool}`；默认保留磁盘 JSONL（之后仍可按 ID 恢复），`?purge=true` 同时删除 JSONL；未知/非 owner 返回 404 |
 | `POST /v1/sessions/{id}/prompt` | `{message, mode?: "steer"\|"follow_up", cwd?, reasoningEffort?, depth?}`，返回 202；`cwd` 仅断言原目录，`reasoningEffort` 粘性，`depth` 仅首个 prompt |
-| `GET /v1/sessions/{id}/events` | SSE 事件流 |
+| `GET /v1/sessions/{id}/events` | SSE 事件流；会话离开内存（删除、空闲清理、服务关闭）时结束；会话文件还在时，重新订阅会从磁盘恢复会话 |
 | `POST /v1/sessions/{id}/abort` | 中止当前运行 |
 | `GET /v1/sessions/{id}/messages` | 消息历史（当前上下文；压缩后第一条是摘要消息） |
 | `GET /v1/sessions/{id}/approvals` | 等待中的工具调用审批，见「工具调用审批」 |
@@ -717,7 +717,11 @@ sub-bot ask --effort high "解释这个仓库"
 超时行为：
 - `streamIdleTimeoutSecs`（默认 1800 秒，1..=7200，可按 provider / 账号 / profile / 请求覆盖，见「流空闲超时」）适用于 OpenAI Chat Completions、Responses 和 Anthropic；每次收到字节重置计时。超时按瞬时错误重试（`message_retry` 的 `kind: "idle_timeout"`），重试用尽后产生 `stopReason: "error"`、`errorMessage: "stream idle timeout after Ns"`。连接超时为 30 秒，初始响应头等待上限为 120 秒。
 - `runTimeoutSecs`（profile，默认 `null`）限制整次运行（含工具和排队消息），对 HTTP、RPC、CLI 都生效。超时取消运行、记录 `run timed out` 警告，并发送 `agent_settled{aborted:true}`。
-- 非流式 `/v1/chat` 的 `timeoutSecs` 覆盖全局 `chatTimeoutSecs`（默认 900 秒）。超时 abort 后最多再等 5 秒收尾，返回 HTTP **504**：`{sessionId, error: "timeout", text, messages}`，保留已收到的部分文本和消息。`stream:true` 不使用此等待上限（仍受流空闲和运行超时限制）。
+- 非流式 `/v1/chat` 的 `timeoutSecs` 覆盖全局 `chatTimeoutSecs`（默认 900 秒）。超时 abort 后最多再等 5 秒收尾，返回 HTTP **504**：`{sessionId, error: "timeout", text, messages}`，保留已收到的部分文本和消息。客户端提前断开不会取消运行，`timeoutSecs` 仍然有效；但还有别的请求需要这次运行时，不会因此中止。`stream:true` 不使用此等待上限（仍受流空闲和运行超时限制）。
+- 两个 SSE 端点（`/v1/chat` 的 `stream:true` 与 `/events`）在没有事件时每 15 秒发一行注释（`:`），模型长时间思考时中间代理和客户端的读超时不会断开连接。
+- 文件系统：工作目录、指令文件或会话文件所在的卷 30 秒没有响应（macOS 隐私授权弹窗未处理、外接盘或网络盘失联）时，用到该路径的请求返回 HTTP **503**，其它会话不受影响。路径恢复之前，再次访问立即返回 503。`DELETE ?purge=true` 返回 503 时，会话已经离开内存、运行已经中止，但文件可能还在，恢复后重试即可。文件工具与 `bash` 的启动同样限时 30 秒，`grep` / `find` 限时 300 秒；中止运行时不必等它们返回。
+- 持久化：会话文件没有响应时，运行最多等 30 秒，之后照常继续。没写入的消息（包括因磁盘已满、没有权限等出错的，出错时上报 `session_persist_failed`）留在内存里，文件恢复后按顺序补写，历史中间不会缺一段；删除会话（保留文件）和关机之前也会再写一次。文件没有响应期间，会话不会被空闲清理；写入出错的会话照常清理。会话离开内存或服务退出时仍没写入的消息会丢失，日志里会有一条 WARN。
+- 任务记录写不进去时，新的异步任务不会启动：没有响应返回 503；写入出错返回 500 `task could not be saved`，并上报 `store_write_failed`。
 
 会话在创建、提交消息、运行结束时刷新空闲计时；读取信息/历史或订阅 SSE 不刷新计时。`serve` 每隔最多 60 秒（更短的非零 TTL 优先）清理超过各自 TTL 且未运行的会话，并记录日志；运行中的会话不会被空闲清理。删除/过期仅释放内存中的会话，JSONL 文件保留在磁盘，之后按旧 ID 访问会自动恢复（`DELETE ?purge=true` 才删除文件）。
 
@@ -792,7 +796,7 @@ def verify(secret: bytes, header: str, raw_body: bytes, tolerance=300):
         return False
 ```
 
-接收端尽快返回 2xx，并按 `X-SubBot-Delivery` 去重（重试使用相同 delivery id；每条 progress/final 事件各有自己的 id）。默认最多 6 次尝试（含首次），`webhookMaxAttempts` 可覆盖次数；每次尝试超时 10 秒（含错误响应体读取）。网络错误、超时、HTTP 408/429/5xx 会重试，其它 4xx 不重试；2xx 成功，3xx 不跟随重定向且不重试。指数退避从 1 秒开始逐次翻倍，加 0–10% 随机抖动，总等待上限 60 秒。429/503 响应的 `Retry-After` 若为非负整数秒，则优先使用（仍限制为最多 60 秒）；不支持 HTTP-date 格式，无效值回退到指数退避。
+接收端尽快返回 2xx，并按 `X-SubBot-Delivery` 去重（重试使用相同 delivery id；每条 progress/final 事件各有自己的 id）。默认最多 6 次尝试（含首次），`webhookMaxAttempts` 可覆盖次数；每次尝试超时 10 秒（含错误响应体读取）。网络错误、超时、HTTP 408/429/5xx 会重试，其它 4xx 不重试；2xx 成功，3xx 不跟随重定向且不重试。指数退避从 1 秒开始逐次翻倍，加 0–10% 随机抖动，总等待上限 60 秒。429/503 响应的 `Retry-After`（非负整数秒或 HTTP-date，过去的日期按 0 秒处理）优先使用，仍限制为最多 60 秒；无效值回退到指数退避。
 
 ### stdio JSONL RPC（父进程直接拉起）
 

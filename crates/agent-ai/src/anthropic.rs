@@ -2,12 +2,12 @@
 #[cfg(test)]
 mod tests;
 use crate::{
-    openai::{drain_sse_lines, idle_timeout_error, redact},
+    http::error_body,
     provider::*,
-    retry::{record_bytes, retry_after, run_with_retries, CallError, RetryCtx},
+    retry::{retry_after, run_with_retries, CallError, RetryCtx},
+    sse::SseReader,
     types::*,
 };
-use futures::StreamExt;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -41,11 +41,6 @@ impl AnthropicProvider {
         }
     }
 
-    fn safe(&self, text: &str) -> String {
-        let text = if self.api_key.expose().is_empty() { text.to_string() } else { text.replace(self.api_key.expose(), "[redacted]") };
-        redact(&text)
-    }
-
     fn request(&self, method: reqwest::Method, endpoint: &str) -> Result<reqwest::RequestBuilder, String> {
         let http = self.http.as_ref().map_err(Clone::clone)?;
         let mut key = reqwest::header::HeaderValue::from_str(self.api_key.expose()).map_err(|_| "invalid Anthropic API key header".to_string())?;
@@ -55,7 +50,7 @@ impl AnthropicProvider {
 
     fn log_request_id(&self, response: &reqwest::Response) {
         if let Some(id) = response.headers().get("request-id").and_then(|v| v.to_str().ok()) {
-            tracing::debug!(request_id = %self.safe(id), status = response.status().as_u16(), "Anthropic response received");
+            tracing::debug!(request_id = %self.api_key.redact(id), status = response.status().as_u16(), "Anthropic response received");
         }
     }
 
@@ -67,7 +62,7 @@ impl AnthropicProvider {
     async fn run(&self, req: &mut Request, tx: mpsc::Sender<AssistantEvent>) -> Result<AssistantMessage, CallError> {
         let result = self.run_inner(req, tx).await;
         result.map_err(|mut error| {
-            error.reason = self.safe(&error.reason);
+            error.reason = self.api_key.redact(&error.reason);
             error
         })
     }
@@ -85,7 +80,7 @@ impl AnthropicProvider {
             }
             let status = response.status();
             let retry_after = response.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(retry_after);
-            let text = tokio::time::timeout(self.idle_timeout(req), response.text()).await.ok().and_then(Result::ok).unwrap_or_default();
+            let text = error_body(response, self.idle_timeout(req)).await;
             let lower = text.to_ascii_lowercase();
             if status == reqwest::StatusCode::BAD_REQUEST
                 && !req.raw_effort
@@ -112,7 +107,7 @@ impl Provider for AnthropicProvider {
 
     fn stream(&self, mut req: Request, cancel: CancellationToken) -> EventStream {
         if !req.raw_effort {
-            req.reasoning = crate::models::resolve_effort_quiet("anthropic", &req.model, req.reasoning).effective;
+            req.reasoning = crate::models::resolve_effort("anthropic", &req.model, req.reasoning).effective;
         }
         let (tx, rx) = mpsc::channel(64);
         let provider = self.clone();
@@ -168,12 +163,12 @@ impl Provider for AnthropicProvider {
                     if let Some(after) = &after {
                         request = request.query(&[("after_id", after)]);
                     }
-                    let response = request.timeout(Duration::from_secs(30)).send().await.map_err(|e| self.safe(&e.to_string()))?;
+                    let response = request.timeout(Duration::from_secs(30)).send().await.map_err(|e| self.api_key.redact(&e.to_string()))?;
                     self.log_request_id(&response);
                     let status = response.status();
-                    let text = response.text().await.map_err(|e| self.safe(&e.to_string()))?;
+                    let text = response.text().await.map_err(|e| self.api_key.redact(&e.to_string()))?;
                     if !status.is_success() {
-                        return Err(self.safe(&format!("Anthropic HTTP {status}: {text}")));
+                        return Err(self.api_key.redact(&format!("Anthropic HTTP {status}: {text}")));
                     }
                     let value: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
                     let data = value["data"].as_array().ok_or("Anthropic models response missing data")?;
@@ -250,9 +245,9 @@ pub fn build_body(req: &Request) -> Value {
     if let Some(last) = messages.iter_mut().rev().find(|m| m["role"] == "user").and_then(|m| m["content"].as_array_mut()).and_then(|blocks| blocks.last_mut()) {
         last["cache_control"] = json!({"type":"ephemeral"});
     }
-    use crate::models::{effort_caps, resolve_effort_quiet, EffortMechanism::*};
+    use crate::models::{effort_caps, resolve_effort, EffortMechanism::*};
     let caps = effort_caps("anthropic", &req.model);
-    let level = if req.raw_effort { req.reasoning } else { resolve_effort_quiet("anthropic", &req.model, req.reasoning).effective };
+    let level = if req.raw_effort { req.reasoning } else { resolve_effort("anthropic", &req.model, req.reasoning).effective };
     let budget = if matches!(caps.mechanism, AnthropicEffortWithBudget | AnthropicBudgetOnly) && !req.raw_effort { thinking_budget(level) } else { None };
     let default_tokens = match level {
         Some(ThinkingLevel::High) => 32000,
@@ -423,7 +418,7 @@ impl StreamState {
                     Some("rate_limit_error") => (true, "rate_limit"),
                     _ => (false, "other"),
                 };
-                return Err(CallError { reason: format!("Anthropic stream error: {}", value["error"]), transient, retry_after: None, kind, usage: None });
+                return Err(CallError { transient, kind, ..CallError::from(format!("Anthropic stream error: {}", value["error"])) });
             }
             _ => {} // ping and future informational events
         }
@@ -458,28 +453,22 @@ async fn parse_stream(response: reqwest::Response, model: &str, tx: &mpsc::Sende
 
 /// Feed SSE events into `state` until `message_stop` or EOF.
 async fn read_stream(response: reqwest::Response, tx: &mpsc::Sender<AssistantEvent>, provider: &AnthropicProvider, idle_timeout: Duration, state: &mut StreamState) -> Result<(), CallError> {
-    let mut bytes = response.bytes_stream();
-    let mut buffer = vec![];
-    while let Some(chunk) = tokio::time::timeout(idle_timeout, bytes.next()).await.map_err(|_| idle_timeout_error(idle_timeout))? {
-        let chunk = chunk.map_err(|_| "stream body read error".to_string())?;
-        record_bytes(chunk.len());
-        buffer.extend_from_slice(&chunk);
-        for data in drain_sse_lines(&mut buffer) {
-            let value: Value = serde_json::from_str(&data).map_err(|_| "Anthropic invalid SSE JSON".to_string())?;
-            // AssistantMessage has no provider-specific ID field; trace it alongside request-id.
-            if value["type"] == "message_start" {
-                if let Some(id) = value["message"]["id"].as_str() {
-                    tracing::debug!(message_id = %provider.safe(id), "Anthropic message started");
-                }
+    let mut lines = SseReader::new(response, idle_timeout);
+    let mut events = vec![];
+    while let Some(data) = lines.next().await? {
+        let value: Value = serde_json::from_str(&data).map_err(|_| "Anthropic invalid SSE JSON".to_string())?;
+        // AssistantMessage has no provider-specific ID field; trace it alongside request-id.
+        if value["type"] == "message_start" {
+            if let Some(id) = value["message"]["id"].as_str() {
+                tracing::debug!(message_id = %provider.api_key.redact(id), "Anthropic message started");
             }
-            let mut events = vec![];
-            state.on_event(&value, &mut events)?;
-            for event in events {
-                tx.send(event).await.map_err(|_| "consumer closed".to_string())?;
-            }
-            if state.completed {
-                return Ok(());
-            }
+        }
+        state.on_event(&value, &mut events)?;
+        for event in events.drain(..) {
+            tx.send(event).await.map_err(|_| "consumer closed".to_string())?;
+        }
+        if state.completed {
+            break;
         }
     }
     Ok(())

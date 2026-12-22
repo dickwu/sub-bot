@@ -135,6 +135,64 @@ fn journal_appends_survives_reopen_and_ignores_torn_and_corrupt_lines() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// 另一个进程正持有当天文件的锁（或磁盘很慢）时，记账不能占住 async worker。
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn contended_journal_does_not_block_other_tasks() {
+    use std::os::fd::AsRawFd;
+    let dir = tmp();
+    let journal = Arc::new(Journal::new(dir.join(USAGE_DIR)));
+    let entry = record(1, "2026-11-16", "anthropic", "work", "claude-opus-5-5", toks(10, 2, 0, 0, 0));
+    journal.append(&entry).unwrap();
+    let file = fs::File::open(journal.dir().join("2026-11-16.jsonl")).unwrap();
+    let locked = crate::hung_fs_tests::stall(move |wait| {
+        // SAFETY: file 在 wait 返回之前一直打开。
+        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+        wait();
+    });
+    let started = std::time::Instant::now();
+    let writer = tokio::spawn({
+        let (journal, entry) = (journal.clone(), entry.clone());
+        async move { journal.record(&entry) }
+    });
+    tokio::task::yield_now().await;
+    tokio::spawn(async { tokio::time::sleep(std::time::Duration::from_millis(50)).await }).await.unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(1), "the only worker was blocked by the journal lock");
+    assert!(!writer.is_finished());
+    drop(locked);
+    writer.await.unwrap();
+    assert_eq!(super::load(journal.dir(), None, None).unwrap().records, vec![entry.clone(), entry]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// 用量目录所在的卷卡住：模型调用只等一次时限，之后不再等待；恢复之后继续记账。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hung_journal_does_not_stop_model_calls() {
+    let dir = tmp();
+    let mut journal = Journal::new(dir.join(USAGE_DIR));
+    journal.limit = std::time::Duration::from_millis(500);
+    let journal = Arc::new(journal);
+    let entry = record(1, "2026-11-16", "anthropic", "work", "claude-opus-5-5", toks(10, 2, 0, 0, 0));
+    let hung = crate::hung_fs_tests::stall({
+        let journal = journal.clone();
+        move |wait| {
+            let _writing = journal.write_lock.lock().unwrap();
+            wait();
+        }
+    });
+    let started = std::time::Instant::now();
+    for _ in 0..5 {
+        journal.record(&entry);
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "model calls waited for the hung journal");
+    drop(hung);
+    crate::hung_fs_tests::eventually("the journal did not recover", async || {
+        journal.record(&entry);
+        super::load(journal.dir(), None, None).unwrap().records.len() >= 2
+    })
+    .await;
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn journal_permissions_and_missing_dir() {
     let dir = tmp();

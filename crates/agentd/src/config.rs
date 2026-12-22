@@ -35,17 +35,19 @@ impl ConfigSelection {
         }
     }
 
-    pub fn log(&self) {
-        match self {
-            Self::File { source, path } => {
-                let source = match source {
-                    ConfigFileSource::Explicit => "explicit",
-                    ConfigFileSource::Env => "env",
-                    ConfigFileSource::DefaultPath => "default-path",
-                };
-                tracing::info!(config_source = source, config_path = ?path, "configuration selected");
-            }
-            Self::BuiltIn(reason) => tracing::info!(config_source = "built-in", reason, "configuration selected"),
+    /// `quiet`: log at DEBUG instead of INFO.
+    pub fn log(&self, quiet: bool) {
+        let (source, path, reason) = match self {
+            Self::File { source: ConfigFileSource::Explicit, path } => ("explicit", Some(path), None),
+            Self::File { source: ConfigFileSource::Env, path } => ("env", Some(path), None),
+            Self::File { source: ConfigFileSource::DefaultPath, path } => ("default-path", Some(path), None),
+            Self::BuiltIn(reason) => ("built-in", None, Some(*reason)),
+        };
+        let path = path.map(tracing::field::debug);
+        if quiet {
+            tracing::debug!(config_source = source, config_path = path, reason, "configuration selected");
+        } else {
+            tracing::info!(config_source = source, config_path = path, reason, "configuration selected");
         }
     }
 }
@@ -523,7 +525,7 @@ pub struct ProviderConfig {
     pub api_key_keychain: Option<KeychainRef>,
     /// provider 级 baseUrl：账号未设置 baseUrl 时使用
     pub base_url: Option<String>,
-    /// 该 provider 在没有配置/请求模型时的默认模型（anthropic 默认 `claude-opus-5-5`）
+    /// 该 provider 在没有配置/请求模型时的默认模型（anthropic 默认 [`DEFAULT_CLAUDE_MODEL`]）
     #[serde(default)]
     pub default_model: Option<String>,
     /// 没有指定账号时使用的账号；默认 "default"

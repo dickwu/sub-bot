@@ -40,7 +40,9 @@ pub struct SessionHandle {
     pub agent: Arc<Agent>,
     pub issues: Arc<Reporter>,
     issue_targets: Vec<ResolvedTarget>,
-    run_generation: std::sync::atomic::AtomicU64,
+    /// 到目前为止提交过的消息数，用来判断“之后有没有新的提交”。
+    pub(crate) run_generation: std::sync::atomic::AtomicU64,
+    claims: Mutex<RunClaims>,
     caller_tools: Vec<String>,
     observing: AtomicBool,
     /// 运行期可变状态（推理强度、路由、issue scope），与 Agent 的 before_run hook 共享
@@ -53,6 +55,31 @@ pub struct SessionHandle {
 }
 
 pub use agent_core::Disposition;
+
+/// 最近一次 run 的编号，以及还需要它的提交数。
+#[derive(Default)]
+struct RunClaims {
+    run: u64,
+    open: usize,
+    /// 会话已经离开内存，不再启动新的 run
+    closed: bool,
+}
+
+impl RunClaims {
+    fn next_run(&mut self) {
+        self.run += 1;
+        self.open = 0;
+    }
+}
+
+/// 一次提交的结果。
+pub struct Submission {
+    pub disposition: Disposition,
+    /// 从这次提交开始的事件，见 [`Agent::submit_with`]
+    pub events: tokio::sync::broadcast::Receiver<AgentEvent>,
+    /// 处理这次提交的 run，见 [`SessionHandle::abandon_run`]
+    pub run: u64,
+}
 
 type ModelsCache = tokio::sync::Mutex<BTreeMap<AccountKey, (Instant, Vec<ModelInfo>)>>;
 const MODELS_CACHE_TTL: Duration = Duration::from_secs(600);
@@ -129,7 +156,7 @@ impl SessionDynamic {
     /// 按当前模型解析推理强度并写入会话；返回解析结果和实际值是否变化。
     pub(crate) fn apply_effort(&self, requested: Option<ThinkingLevel>) -> (EffortResolution, bool) {
         let model = self.model.get();
-        let resolution = agent_ai::resolve_effort_quiet(&self.provider_id, &model, requested);
+        let resolution = agent_ai::resolve_effort(&self.provider_id, &model, requested);
         // 调整只在会话层 warn，且同一 (模型, 请求值) 只报一次（创建与路由都会解析；provider 内部的二次解析只记 debug）。
         if let Some(reason) = &resolution.adjusted {
             let mut warned = self.effort_warned.lock().unwrap();
@@ -277,11 +304,64 @@ impl SessionDynamic {
 impl SessionHandle {
     /// 运行中则排队（默认 follow_up），否则后台启动一次 run。
     pub fn submit(self: &Arc<Self>, text: String, mode: Option<&str>) -> Disposition {
-        self.submit_message(Message::user_text(text), mode)
+        self.submit_message(Message::user_text(text), mode).disposition
     }
 
-    /// 同 [`Self::submit`]，提交一条现成的消息（例如手动压缩期间排队、之后重新提交的消息）。
-    pub fn submit_message(self: &Arc<Self>, msg: Message, mode: Option<&str>) -> Disposition {
+    /// 同 [`Self::submit`]，提交一条现成的消息。
+    pub fn submit_message(self: &Arc<Self>, msg: Message, mode: Option<&str>) -> Submission {
+        let mut claims = self.claims.lock().unwrap();
+        let (disposition, events) = self.enqueue(msg, mode);
+        if disposition == Disposition::Started {
+            claims.next_run();
+        }
+        claims.open += 1;
+        Submission { disposition, events, run: claims.run }
+    }
+
+    /// 独占会话，见 [`Agent::try_exclusive`]；正在运行或已经离开内存时返回 None。期间排队的消息都属于 [`Self::resume`] 启动的 run。
+    pub(crate) fn pause(&self) -> Option<agent_core::ExclusiveGuard> {
+        let mut claims = self.claims.lock().unwrap();
+        if claims.closed {
+            return None;
+        }
+        let paused = self.agent.try_exclusive()?;
+        claims.next_run();
+        // 独占自己也算一份：排队的请求到了时限不能中止它
+        claims.open = 1;
+        Some(paused)
+    }
+
+    /// 结束独占，按顺序重新提交期间排队的消息。会话已经离开内存时丢弃它们，等着它们的请求得到“已中止”，与中止 run 一样。
+    pub(crate) fn resume(self: &Arc<Self>, paused: agent_core::ExclusiveGuard) {
+        // 一直持锁，中间不会插进别的提交；这些消息在排队时已经登记过
+        let mut claims = self.claims.lock().unwrap();
+        claims.open -= 1;
+        let queued = paused.release();
+        if claims.closed && !queued.is_empty() {
+            tracing::warn!(issue = "typed", discarded = queued.len(), "discarded queued messages after abort");
+            self.agent.emit(AgentEvent::AgentSettled { aborted: true });
+            return;
+        }
+        for (message, mode) in queued {
+            self.enqueue(message, Some(mode));
+        }
+    }
+
+    /// 会话离开内存：中止 run，独占结束后也不再处理期间排队的消息。
+    pub(crate) fn close(&self) {
+        self.claims.lock().unwrap().closed = true;
+        self.agent.abort();
+    }
+
+    /// 等 run 结束：它在写入最后的消息之后才算结束。
+    pub(crate) async fn settled(&self) {
+        while self.agent.is_running() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// 启动或排队，不改动 [`RunClaims`]。
+    fn enqueue(self: &Arc<Self>, msg: Message, mode: Option<&str>) -> (Disposition, tokio::sync::broadcast::Receiver<AgentEvent>) {
         self.dynamic.prompted.store(true, Ordering::Relaxed);
         self.run_generation.fetch_add(1, Ordering::Relaxed);
         if self.scope().task_id.is_none() {
@@ -334,7 +414,7 @@ impl SessionHandle {
         }
         let _entered = span.enter();
         let started = std::time::Instant::now();
-        let disposition = self.agent.submit_with(msg, mode, move |new| {
+        let (disposition, events) = self.agent.submit_with(msg, mode, move |new| {
             let (mut input, mut output, mut reasoning_tokens, mut tools) = (0u64, 0u64, 0u64, 0usize);
             let mut stop = None;
             for m in &new {
@@ -363,7 +443,22 @@ impl SessionHandle {
         });
         drop(activity);
         tracing::info!(prompt_chars = msg_len, ?disposition, "message submitted");
-        disposition
+        (disposition, events)
+    }
+
+    /// `run` 里的一次提交到了时限，而且已经没有人在等它。其它提交也都如此时中止 run；返回是否中止。
+    pub fn abandon_run(&self, run: u64) -> bool {
+        // 提交时也持有这把锁：不会中止恰好在这时加入的消息
+        let mut claims = self.claims.lock().unwrap();
+        if claims.run != run {
+            return false;
+        }
+        claims.open -= 1;
+        if claims.open > 0 {
+            return false;
+        }
+        self.agent.abort();
+        true
     }
 
     /// 实际生效的推理强度：上次修改之后有调用记录时取最近一次真正发送的值（含运行时降级），否则取会话解析后的值。
@@ -617,6 +712,30 @@ impl std::fmt::Display for TooManySessions {
 
 impl std::error::Error for TooManySessions {}
 
+/// [`Hub::prepare_session`] 的结果。
+pub(crate) enum Prepared {
+    /// 并发恢复：同一会话已经在内存里
+    Existing(Arc<SessionHandle>),
+    New(NewSession),
+}
+
+/// 已构造、尚未登记的会话。没有登记就被丢弃时（调用方超时、达到上限、关机）删除刚创建的 JSONL，不留孤儿文件。
+pub(crate) struct NewSession {
+    handle: Arc<SessionHandle>,
+    /// 本次新建的会话文件；恢复的会话为 None，它的文件不能删
+    fresh_file: Option<PathBuf>,
+}
+
+impl Drop for NewSession {
+    fn drop(&mut self) {
+        let Some(path) = self.fresh_file.take() else { return };
+        tracing::info!(session_id = %self.handle.id, "session discarded before registration");
+        if let Err(error) = agent_core::blocking::in_place(|| std::fs::remove_file(path)) {
+            tracing::warn!(session_id = %self.handle.id, %error, "file of a discarded session could not be deleted");
+        }
+    }
+}
+
 /// 从 JSONL 重建会话所需的状态（见 sessions.rs `Hub::load_persisted`）。
 pub(crate) struct Restore {
     pub store: Session,
@@ -641,6 +760,17 @@ pub enum TaskStatus {
     Failed,
     Timeout,
     Aborted,
+}
+
+/// Why [`Hub::submit_task`] did not accept a task.
+#[derive(Debug)]
+pub enum TaskRejected {
+    /// Unknown session or shutdown
+    NoSession,
+    /// The journal did not respond in time
+    Unresponsive(agent_core::blocking::BlockingError),
+    /// Writing the journal failed
+    NotSaved,
 }
 
 pub fn classify_llm_error(message: &str) -> (&'static str, Option<u16>) {
@@ -702,6 +832,14 @@ pub struct Task {
     finished: Option<Instant>,
 }
 
+impl Task {
+    /// A record that the next start drops: without it, that start would report a task that was never accepted
+    /// as interrupted.
+    pub(crate) fn expired(self) -> Self {
+        Self { status: TaskStatus::Failed, finished_at: Some(0), ..self }
+    }
+}
+
 pub(crate) fn unix_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
@@ -758,13 +896,15 @@ pub struct Hub {
     /// 会话 JSONL 根目录（每个 client 一个子目录）；None = 不持久化
     pub(crate) session_dir: Option<PathBuf>,
     pub(crate) sessions: Mutex<HashMap<String, Arc<SessionHandle>>>,
-    store: Arc<crate::store::Store>,
+    pub(crate) store: Arc<crate::store::Store>,
     /// 用量日志（`<dataDir>/usage`），不占用 state/ 的独占锁
     pub(crate) usage: Arc<crate::usage::Journal>,
     /// Immutable pricing snapshots; construction does not touch disk or network.
     pub(crate) pricing: Arc<crate::usage::price_store::PriceStore>,
     shutting_down: AtomicBool,
     http: reqwest::Client,
+    /// 请求路径上单次文件系统操作的时限
+    pub(crate) fs_timeout: Duration,
     #[cfg(test)]
     pub(crate) callback_timeout: Option<Duration>,
     models_cache: Arc<ModelsCache>,
@@ -992,19 +1132,21 @@ impl Hub {
         let pricing = Arc::new(crate::usage::price_store::PriceStore::new(data_dir, &config.effective_pricing()));
         let pending = store.pending();
         issues.attach_store(&store);
-        for task in store.tasks.lock().unwrap().values_mut() {
-            if matches!(task.status, TaskStatus::Queued | TaskStatus::Running) {
+        let interrupted: Vec<String> = store.tasks.lock().unwrap().values().filter(|t| matches!(t.status, TaskStatus::Queued | TaskStatus::Running)).map(|t| t.task_id.clone()).collect();
+        for id in interrupted {
+            let updated = store.update_task(&id, |task| {
                 task.status = TaskStatus::Failed;
                 task.error = Some("interrupted by restart".into());
                 task.finished_at = Some(unix_ms());
-                store.save_task(task)?;
-                let scope = IssueScope { client: Some(task.owner.clone()), task_id: Some(task.task_id.clone()), session_id: Some(task.session_id.clone()), ..Default::default() };
-                if let Some(client) = config.clients.iter().find(|c| c.name == task.owner) {
-                    issues.subscribe(crate::issues::ScopeKey::Task(task.task_id.clone()), task.owner.clone(), client.resolved_webhooks.clone());
-                }
-                issues.report(IssueEvent::new(Severity::Error, "task_interrupted", "store", "interrupted by restart").scope(scope));
-                issues.unsubscribe(&crate::issues::ScopeKey::Task(task.task_id.clone()));
+            });
+            let Some((task, saved)) = updated else { continue };
+            saved?;
+            let scope = IssueScope { client: Some(task.owner.clone()), task_id: Some(id.clone()), session_id: Some(task.session_id.clone()), ..Default::default() };
+            if let Some(client) = config.clients.iter().find(|c| c.name == task.owner) {
+                issues.subscribe(crate::issues::ScopeKey::Task(id.clone()), task.owner.clone(), client.resolved_webhooks.clone());
             }
+            issues.report(IssueEvent::new(Severity::Error, "task_interrupted", "store", "interrupted by restart").scope(scope));
+            issues.unsubscribe(&crate::issues::ScopeKey::Task(id));
         }
         for delivery in pending {
             let targets = match &delivery.client {
@@ -1037,6 +1179,7 @@ impl Hub {
             sessions: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
             http: agent_ai::http::client(),
+            fs_timeout: agent_core::blocking::FS_TIMEOUT,
             #[cfg(test)]
             callback_timeout: None,
             models_cache: Default::default(),
@@ -1047,18 +1190,17 @@ impl Hub {
         self.shutting_down.load(Ordering::Relaxed)
     }
 
-    /// Admission and task registration share the session lock with shutdown/removal.
-    pub fn submit_task(&self, client: &Client, session_id: &str, text: String, targets: &[ResolvedTarget]) -> Option<Task> {
-        let sessions = self.sessions.lock().unwrap();
-        if self.is_shutting_down() {
-            return None;
+    /// The task is durable before it is accepted. The journal write (fsync) happens without the session lock;
+    /// admission and registration then share that lock with shutdown/removal.
+    pub fn submit_task(&self, client: &Client, session_id: &str, text: String, targets: &[ResolvedTarget]) -> Result<(Task, tokio::sync::broadcast::Receiver<AgentEvent>), TaskRejected> {
+        if self.is_shutting_down() || self.get(client, session_id).is_none() {
+            return Err(TaskRejected::NoSession);
         }
-        let h = sessions.get(session_id).filter(|h| h.owner == client.name)?;
-        let mut task = Task {
+        let task = Task {
             task_id: uuid::Uuid::new_v4().to_string(),
             owner: client.name.clone(),
             session_id: session_id.into(),
-            status: TaskStatus::Queued,
+            status: TaskStatus::Running,
             created_at: unix_ms(),
             finished_at: None,
             result: None,
@@ -1067,13 +1209,17 @@ impl Hub {
             deliveries: vec![],
             finished: None,
         };
-        if self.store.save_task(&task).is_err() {
-            return None;
+        if self.store.save_new_task(&task, self.fs_timeout).map_err(TaskRejected::Unresponsive)?.is_err() {
+            self.report_unsaved_task();
+            return Err(TaskRejected::NotSaved);
         }
-        task.status = TaskStatus::Running;
-        if self.store.save_task(&task).is_err() {
-            return None;
-        }
+        let sessions = self.sessions.lock().unwrap();
+        let Some(h) = sessions.get(session_id).filter(|h| h.owner == client.name && !self.is_shutting_down()) else {
+            drop(sessions);
+            // The session went away during the write.
+            let _ = self.store.discard_task(task);
+            return Err(TaskRejected::NoSession);
+        };
         h.dynamic.issue_scope.lock().unwrap().task_id = Some(task.task_id.clone());
         self.store.tasks.lock().unwrap().insert(task.task_id.clone(), task.clone());
         let issue_targets: Vec<_> = targets.iter().filter(|t| t.wants("issues")).cloned().collect();
@@ -1081,8 +1227,7 @@ impl Hub {
             // I1 routes each matching scope independently; task events already carry task_id.
             self.issues.subscribe(crate::issues::ScopeKey::Task(task.task_id.clone()), client.name.clone(), issue_targets);
         }
-        h.submit(text, None);
-        Some(task)
+        Ok((task, h.submit_message(Message::user_text(text), None).events))
     }
 
     pub fn unsubscribe_task(&self, task_id: &str, session: &SessionHandle) {
@@ -1099,53 +1244,48 @@ impl Hub {
     }
 
     pub fn finish_task(&self, id: &str, status: TaskStatus, result: serde_json::Value) -> Option<Task> {
-        let mut tasks = self.store.tasks.lock().unwrap();
-        let task = tasks.get_mut(id)?;
-        task.status = status;
-        task.error = result["error"].as_str().map(str::to_owned);
-        task.result = Some(result);
-        task.finished_at = Some(unix_ms());
-        task.finished = Some(Instant::now());
-        if self.store.save_task(task).is_err() {
-            self.issues.report(IssueEvent::new(Severity::Error, "store_write_failed", "store", "Task journal write failed"));
+        self.update_task(id, |task| {
+            task.status = status;
+            task.error = result["error"].as_str().map(str::to_owned);
+            task.result = Some(result);
+            task.finished_at = Some(unix_ms());
+            task.finished = Some(Instant::now());
+        })
+    }
+
+    fn update_task(&self, id: &str, change: impl FnOnce(&mut Task)) -> Option<Task> {
+        let (task, saved) = self.store.update_task(id, change)?;
+        if saved.is_err() {
+            self.report_unsaved_task();
         }
-        Some(task.clone())
+        Some(task)
+    }
+
+    fn report_unsaved_task(&self) {
+        self.issues.report(IssueEvent::new(Severity::Error, "store_write_failed", "store", "Task journal write failed"));
     }
 
     /// Enqueue durably before spawning network work. Workers never retain the hub.
     pub fn webhook_queue(self: &Arc<Self>, id: String, target: WebhookTarget) -> WebhookQueue {
-        let mut tasks = self.store.tasks.lock().unwrap();
-        let task = tasks.get_mut(&id).expect("registered task");
-        let index = task.deliveries.len();
-        task.deliveries.push(TargetDelivery {
+        let delivery = TargetDelivery {
             host: crate::issues::host(&target.url),
             status: DeliveryStatus { delivery_id: String::new(), event: String::new(), state: DeliveryState::Pending, attempts: 0, last_status: None, last_error: None },
-        });
-        if self.store.save_task(task).is_err() {
-            self.issues.report(IssueEvent::new(Severity::Error, "store_write_failed", "store", "Task journal write failed"));
-        }
+        };
+        let task = self.update_task(&id, |task| task.deliveries.push(delivery)).expect("registered task");
         WebhookQueue {
             store: Arc::downgrade(&self.store),
             reporter: self.issues.clone(),
             target,
-            client: task.owner.clone(),
-            session_id: task.session_id.clone(),
+            client: task.owner,
+            session_id: task.session_id,
             task_id: id,
-            index,
+            index: task.deliveries.len() - 1,
             policy: RetryPolicy { max_attempts: self.config.webhook_max_attempts, ..Default::default() },
         }
     }
 
     pub fn create_session(&self, client: &Client, req: SessionRequest) -> Result<Arc<SessionHandle>> {
-        self.create_session_with_ttl(client, req, false)
-    }
-
-    pub fn create_chat_session(&self, client: &Client, req: SessionRequest) -> Result<Arc<SessionHandle>> {
-        self.create_session_with_ttl(client, req, true)
-    }
-
-    fn create_session_with_ttl(&self, client: &Client, req: SessionRequest, ephemeral: bool) -> Result<Arc<SessionHandle>> {
-        self.create_inner(client, req, ephemeral, None)
+        self.create_inner(client, req, false)
     }
 
     fn request_profile(&self, client: &Client, req: &SessionRequest) -> Result<(String, &Profile)> {
@@ -1208,24 +1348,53 @@ impl Hub {
         self.issues.redact(&path.to_string_lossy()).escape_debug().to_string()
     }
 
-    /// 新建会话，或（`restore`）用持久化的 JSONL 重建会话：沿用原 id、历史和已确定的路由，追加写入同一文件。
-    pub(crate) fn create_inner(&self, client: &Client, mut req: SessionRequest, ephemeral: bool, restore: Option<Restore>) -> Result<Arc<SessionHandle>> {
-        // 上限检查与插入共用 map 锁，避免并发创建突破上限。
-        let mut sessions = self.sessions.lock().unwrap();
-        anyhow::ensure!(!self.shutting_down.load(Ordering::Relaxed), "server is shutting down");
-        if let Some(existing) = restore.as_ref().and_then(|r| sessions.get(&r.store.id)) {
-            // 并发恢复同一个会话：使用已经在内存里的那个
+    /// 准入检查：关机、并发恢复（返回已在内存里的会话）、会话数上限。
+    fn admit(&self, sessions: &mut HashMap<String, Arc<SessionHandle>>, client: &Client, restoring: Option<&str>) -> Result<Option<Arc<SessionHandle>>> {
+        anyhow::ensure!(!self.is_shutting_down(), "server is shutting down");
+        if let Some(existing) = restoring.and_then(|id| sessions.get(id)) {
             anyhow::ensure!(existing.owner == client.name, "session id collision");
-            return Ok(existing.clone());
+            return Ok(Some(existing.clone()));
         }
         let cap = self.config.max_sessions_per_client;
         if cap != 0 && sessions.values().filter(|h| h.owner == client.name).count() >= cap {
-            Self::evict_idle_from(&mut sessions, Instant::now(), Some(&client.name));
+            Self::evict_idle_from(sessions, Instant::now(), Some(&client.name));
             if sessions.values().filter(|h| h.owner == client.name).count() >= cap {
                 self.issues
                     .report(IssueEvent::new(Severity::Warn, "session_limit", "session", "Client session limit reached").scope(IssueScope { client: Some(client.name.clone()), ..Default::default() }));
                 return Err(TooManySessions.into());
             }
+        }
+        Ok(None)
+    }
+
+    /// 同步创建会话，会访问文件系统；HTTP 使用 [`Hub::create_session_async`]。
+    pub(crate) fn create_inner(&self, client: &Client, req: SessionRequest, ephemeral: bool) -> Result<Arc<SessionHandle>> {
+        let prepared = self.prepare_session(client, req, ephemeral, None)?;
+        self.register_session(client, prepared)
+    }
+
+    /// 登记 [`Hub::prepare_session`] 的结果。准备期间没有持锁，所以在插入的同一把锁内重新做准入检查：上限因此仍然精确，
+    /// 并发恢复同一会话时使用先登记的那个。
+    pub(crate) fn register_session(&self, client: &Client, prepared: Prepared) -> Result<Arc<SessionHandle>> {
+        let mut new = match prepared {
+            Prepared::Existing(h) => return Ok(h),
+            Prepared::New(new) => new,
+        };
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(existing) = self.admit(&mut sessions, client, Some(&new.handle.id))? {
+            return Ok(existing);
+        }
+        new.fresh_file = None;
+        sessions.insert(new.handle.id.clone(), new.handle.clone());
+        Ok(new.handle.clone())
+    }
+
+    /// 校验请求并构造会话，但不登记：新建，或（`restore`）用持久化的 JSONL 重建——沿用原 id、历史和已确定的路由，
+    /// 追加写入同一文件。路径解析、上下文文件和会话文件都可能卡住（macOS TCC、失联的网络盘），
+    /// 所以这里只在准入检查时短暂持有 map 锁：持锁访问文件系统会让一个坏路径冻结所有会话。
+    pub(crate) fn prepare_session(&self, client: &Client, mut req: SessionRequest, ephemeral: bool, restore: Option<Restore>) -> Result<Prepared> {
+        if let Some(existing) = self.admit(&mut self.sessions.lock().unwrap(), client, restore.as_ref().map(|r| r.store.id.as_str()))? {
+            return Ok(Prepared::Existing(existing));
         }
         let (profile_name, p) = self.request_profile(client, &req)?;
         req.validate_limits()?;
@@ -1400,8 +1569,10 @@ impl Hub {
             }
         };
         let persisted = store.is_some();
+        let fresh_file = store.as_ref().filter(|_| !restored).map(|s| s.path.clone());
         let hooks = Arc::new(crate::sessions::SessionHooks::new(crate::sessions::HooksInit {
             store,
+            fs_timeout: self.fs_timeout,
             dynamic: dynamic.clone(),
             settings: crate::compaction::CompactionSettings::resolve(&self.config.compaction, p.compaction.as_ref()),
             context_window: p.context_window,
@@ -1446,13 +1617,14 @@ impl Hub {
             stream_idle_timeout_secs = llm.stream_idle_timeout_secs, llm_max_retries = llm.llm_max_retries, persisted, restored, "session created"
         );
         self.warn_short_timeouts(&id, &profile_name, p, llm.stream_idle_timeout_secs);
-        let h = Arc::new(SessionHandle {
+        let handle = Arc::new(SessionHandle {
             issues: self.issues.clone(),
             issue_targets: client.resolved_webhooks.iter().filter(|t| t.wants("issues")).cloned().collect(),
             run_generation: std::sync::atomic::AtomicU64::new(0),
+            claims: Default::default(),
             caller_tools,
             observing: AtomicBool::new(false),
-            id: id.clone(),
+            id,
             owner: client.name.clone(),
             profile: profile_name,
             account,
@@ -1465,8 +1637,7 @@ impl Hub {
             idle_ttl: Duration::from_secs(if ephemeral { self.config.chat_session_ttl_secs } else { self.config.session_idle_ttl_secs }),
             ephemeral,
         });
-        sessions.insert(id, h.clone());
-        Ok(h)
+        Ok(Prepared::New(NewSession { handle, fresh_file }))
     }
 
     /// 只返回属于该 client 的会话；别的 bot 的会话一律当作不存在。
@@ -1475,13 +1646,13 @@ impl Hub {
     }
 
     /// HTTP 提交与删除/清理共用 map 锁：已取出的旧 handle 不能在删除后重新启动。
-    pub fn submit(&self, client: &Client, id: &str, text: String, mode: Option<&str>) -> Option<Disposition> {
+    pub fn submit(&self, client: &Client, id: &str, text: String, mode: Option<&str>) -> Option<Submission> {
         let sessions = self.sessions.lock().unwrap();
         if self.is_shutting_down() {
             return None;
         }
         let h = sessions.get(id).filter(|h| h.owner == client.name)?;
-        Some(h.submit(text, mode))
+        Some(h.submit_message(Message::user_text(text), mode))
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1496,7 +1667,9 @@ impl Hub {
             return None;
         }
         let h = sessions.remove(id).unwrap();
-        h.agent.abort();
+        h.close();
+        // 运行结束后的延迟退订依赖 handle 还在；仍持有 sessions 锁，不会误删同一 id 重新恢复后的订阅
+        self.issues.unsubscribe(&crate::issues::ScopeKey::Session(h.id.clone()));
         tracing::info!(session_id = %h.id, bot = %h.owner, "session deleted from memory");
         Some(h)
     }
@@ -1514,17 +1687,41 @@ impl Hub {
             self.issues.report(IssueEvent::new(Severity::Warn, "shutdown_inflight", "runtime", "Shutdown with in-flight work").details(serde_json::json!({"sessions": n, "tasks": m})));
         }
         for h in &sessions {
-            h.agent.abort();
+            h.close();
         }
-        // Agent 在持久化回调之后才清除 running；不持有 map 锁跨 await。
-        let _ = tokio::time::timeout(Duration::from_secs(self.config.shutdown_grace_secs), async {
-            while sessions.iter().any(|h| h.agent.is_running()) || self.store.tasks.lock().unwrap().values().any(|t| t.status == TaskStatus::Running) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        let grace = Duration::from_secs(self.config.shutdown_grace_secs);
+        let _ = tokio::time::timeout(grace, async {
+            // 一个 run 可能卡在自己的会话文件上：过了一半时间就先为其它会话补写和投递，再继续等它
+            if tokio::time::timeout(grace / 2, self.settled(&sessions)).await.is_err() {
+                self.save_and_deliver(&sessions).await;
+                self.settled(&sessions).await;
             }
-            self.issues.flush(Duration::from_secs(self.config.shutdown_grace_secs)).await;
-            self.store.flush().await;
+            self.save_and_deliver(&sessions).await;
         })
         .await;
+        for h in &sessions {
+            h.hooks.warn_unsaved();
+        }
+    }
+
+    /// 等这些（已经关闭的）会话的 run 和所有任务结束。
+    async fn settled(&self, sessions: &[Arc<SessionHandle>]) {
+        for h in sessions {
+            h.settled().await;
+        }
+        while self.store.tasks.lock().unwrap().values().any(|t| t.status == TaskStatus::Running) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// 关机前最后的补写和投递。同时进行：卡住的会话文件不能占用发送 issue 和 webhook 的时间。
+    async fn save_and_deliver(&self, sessions: &[Arc<SessionHandle>]) {
+        let saves = futures::future::join_all(sessions.iter().map(|h| h.hooks.save_queued()));
+        let deliveries = async {
+            self.issues.flush(Duration::from_secs(self.config.shutdown_grace_secs)).await;
+            self.store.flush().await;
+        };
+        tokio::join!(saves, deliveries);
     }
 
     pub fn evict_idle(&self, now: Instant) -> usize {
@@ -1534,7 +1731,13 @@ impl Hub {
                 |finished| now.saturating_duration_since(finished) <= Duration::from_secs(self.config.task_ttl_secs),
             )
         });
-        Self::evict_idle_from(&mut self.sessions.lock().unwrap(), now, None)
+        let mut sessions = self.sessions.lock().unwrap();
+        // 先清理：离开内存的会话之后可能马上被恢复，那时不能再有它的写入
+        let evicted = Self::evict_idle_from(&mut sessions, now, None);
+        for h in sessions.values().filter(|h| h.hooks.has_unsaved()).cloned() {
+            tokio::spawn(async move { h.hooks.save_queued().await });
+        }
+        evicted
     }
 
     fn evict_idle_from(sessions: &mut HashMap<String, Arc<SessionHandle>>, now: Instant, owner: Option<&str>) -> usize {
@@ -1544,10 +1747,11 @@ impl Hub {
                 return true;
             }
             let activity = h.last_activity.lock().unwrap();
-            if h.agent.is_running() || now.saturating_duration_since(*activity) <= h.idle_ttl {
+            if h.agent.is_running() || now.saturating_duration_since(*activity) <= h.idle_ttl || h.hooks.awaits_file() {
                 return true;
             }
             tracing::info!(session_id = %h.id, bot = %h.owner, ephemeral = h.ephemeral, "idle session evicted; persisted JSONL files retained");
+            h.hooks.warn_unsaved();
             false
         });
         before - sessions.len()
@@ -1709,7 +1913,7 @@ impl Hub {
         select_provider(None, p.provider.as_deref(), p.model.as_deref().unwrap_or(&self.config.default_model), &self.default_provider)
     }
 
-    /// 没有请求/配置模型时 provider 的默认模型：providers.<id>.defaultModel > （anthropic 且全局 defaultModel 不是 Claude 时）claude-opus-5-5 > defaultModel。
+    /// 没有请求/配置模型时 provider 的默认模型：providers.<id>.defaultModel > （anthropic 且全局 defaultModel 不是 Claude 时）[`crate::config::DEFAULT_CLAUDE_MODEL`] > defaultModel。
     pub fn default_model_for(&self, provider_id: &str) -> String {
         if let Some(model) = self.config.providers.get(provider_id).and_then(|p| p.default_model.clone()) {
             return model;
@@ -1791,6 +1995,7 @@ impl Hub {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::sessions_tests::reopen;
     use agent_ai::keychain::{mock::MockKeychain, KeychainError};
 
     fn config() -> Config {
@@ -2413,7 +2618,7 @@ pub(crate) mod tests {
             assert!(memory.store.tasks.lock().unwrap().is_empty());
             assert!(memory.store.pending().is_empty());
             let h = memory.create_session(&cfg.clients[0], SessionRequest::default()).unwrap();
-            let local = memory.submit_task(&cfg.clients[0], &h.id, "hello".into(), &[]).unwrap();
+            let (local, _) = memory.submit_task(&cfg.clients[0], &h.id, "hello".into(), &[]).unwrap();
             memory.finish_task(&local.task_id, TaskStatus::Succeeded, serde_json::json!({"text": "done"})).unwrap();
             memory.store.save_delivery(&delivery).unwrap();
             assert_eq!(memory.store.pending().len(), 1);
@@ -2468,7 +2673,7 @@ pub(crate) mod tests {
         let reporter = Reporter::new(&cfg.alerts, None, vec![]);
         let hub = Hub::with_reporter(cfg.clone(), "faux", None, None, reporter.clone(), StoreMode::Persistent).unwrap();
         let h = hub.create_session(&cfg.clients[0], SessionRequest::default()).unwrap();
-        let task = hub.submit_task(&cfg.clients[0], &h.id, "hello".into(), &cfg.clients[0].resolved_webhooks).unwrap();
+        let (task, _) = hub.submit_task(&cfg.clients[0], &h.id, "hello".into(), &cfg.clients[0].resolved_webhooks).unwrap();
         let queue = hub.webhook_queue(task.task_id.clone(), target);
         queue.send(("task.completed", serde_json::json!({"ok": true}))).unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -2484,17 +2689,7 @@ pub(crate) mod tests {
         drop(hub);
         assert!(weak.upgrade().is_none());
         healthy.store(true, Ordering::Relaxed);
-        // flock 跟随打开的文件描述：并行测试里别的线程 fork 的子进程可能暂时持有它的副本（CI 上可复现），最多等 15 秒重试。
-        let mut reopen = 0;
-        let hub = loop {
-            match Hub::with_reporter(cfg.clone(), "faux", None, None, reporter.clone(), StoreMode::Persistent) {
-                Err(e) if reopen < 1500 && format!("{e:#}").contains("is in use by another sub-bot server") => {
-                    reopen += 1;
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                other => break other.unwrap(),
-            }
-        };
+        let hub = reopen(|| Hub::with_reporter(cfg.clone(), "faux", None, None, reporter.clone(), StoreMode::Persistent));
         let restored = hub.get_task(&cfg.clients[0], &task.task_id).unwrap();
         assert_eq!(restored.status, TaskStatus::Failed);
         assert_eq!(restored.error.as_deref(), Some("interrupted by restart"));
@@ -2536,7 +2731,7 @@ pub(crate) mod tests {
         let reporter = Reporter::new(&cfg.alerts, None, vec![]);
         let hub = Hub::with_reporter(cfg.clone(), "faux", None, None, reporter.clone(), StoreMode::Persistent).unwrap();
         let h = hub.create_session(&cfg.clients[0], SessionRequest::default()).unwrap();
-        let task = hub.submit_task(&cfg.clients[0], &h.id, "hello".into(), &[]).unwrap();
+        let (task, _) = hub.submit_task(&cfg.clients[0], &h.id, "hello".into(), &[]).unwrap();
         let queue = hub.webhook_queue(task.task_id.clone(), WebhookTarget { url: "http://127.0.0.1:1/removed".into(), secret: None });
         queue.send(("task.completed", serde_json::json!({}))).unwrap();
         tokio::time::timeout(Duration::from_secs(1), hub.abort_all()).await.unwrap();
@@ -2544,7 +2739,7 @@ pub(crate) mod tests {
         assert!(!hub.store.pending().is_empty());
         drop(queue);
         drop(hub);
-        let hub = Hub::with_reporter(cfg.clone(), "faux", None, None, reporter.clone(), StoreMode::Persistent).unwrap();
+        let hub = reopen(|| Hub::with_reporter(cfg.clone(), "faux", None, None, reporter.clone(), StoreMode::Persistent));
         tokio::time::timeout(Duration::from_secs(3), hub.store.flush()).await.unwrap();
         reporter.flush(Duration::from_secs(3)).await;
         let task = hub.get_task(&cfg.clients[0], &task.task_id).unwrap();
@@ -2698,7 +2893,9 @@ pub(crate) mod tests {
         let mut hub = Hub::new(config(), "faux", None, None).unwrap();
         Arc::get_mut(&mut hub).unwrap().issues = Reporter::new(&hub.config.alerts, None, vec![]);
         let h = hub.create_session(&hub.config.clients[0], SessionRequest::default()).unwrap();
-        for (text, kind) in [("[timed out] PRIVATE_OUTPUT", "tool_timeout"), ("[aborted] PRIVATE_OUTPUT", "tool_aborted"), ("PRIVATE_OUTPUT [exit code 7]", "tool_error")] {
+        let hung_path = agent_core::blocking::BlockingError::TimedOut(Duration::from_secs(30)).to_string();
+        for (text, kind) in [("[timed out] PRIVATE_OUTPUT", "tool_timeout"), (&hung_path, "tool_timeout"), ("[aborted] PRIVATE_OUTPUT", "tool_aborted"), ("PRIVATE_OUTPUT [exit code 7]", "tool_error")]
+        {
             h.report_event(&AgentEvent::ToolExecutionEnd { tool_call_id: "call".into(), tool_name: "bash".into(), result: agent_core::ToolResult::error(text), is_error: true });
             hub.issues.flush(Duration::from_secs(2)).await;
             let events = hub.issues.recent(Some("default"), 0, 1);
@@ -2767,7 +2964,7 @@ pub(crate) mod tests {
             .into_iter()
             .map(|path| ResolvedTarget { target: WebhookTarget { url: format!("{base}/{path}"), secret: None }, events: Some(vec!["issues".into()]), min_severity: None })
             .collect();
-        let task = hub.submit_task(&hub.config.clients[0], &h.id, "hello".into(), &targets).unwrap();
+        let (task, _) = hub.submit_task(&hub.config.clients[0], &h.id, "hello".into(), &targets).unwrap();
         let queue = hub.webhook_queue(task.task_id.clone(), targets[0].target.clone());
         queue.send(("task.completed", serde_json::json!({}))).unwrap();
         tokio::time::timeout(Duration::from_secs(3), started.notified()).await.unwrap();
@@ -2885,7 +3082,7 @@ pub(crate) mod tests {
         let hub = Hub::new(config(), "faux", None, None).unwrap();
         let client = &hub.config.clients[0];
         let regular = hub.create_session(client, SessionRequest::default()).unwrap();
-        let chat = hub.create_chat_session(client, SessionRequest::default()).unwrap();
+        let chat = hub.create_inner(client, SessionRequest::default(), true).unwrap();
         let now = Instant::now();
         *regular.last_activity.lock().unwrap() = now;
         *chat.last_activity.lock().unwrap() = now;
@@ -2905,7 +3102,7 @@ pub(crate) mod tests {
         let hub = Hub::new(cfg.clone(), "faux", None, None).unwrap();
         let client = &hub.config.clients[0];
         let regular = hub.create_session(client, SessionRequest::default()).unwrap();
-        hub.create_chat_session(client, SessionRequest::default()).unwrap();
+        hub.create_inner(client, SessionRequest::default(), true).unwrap();
         assert_eq!(hub.sweep_interval(), Some(Duration::from_secs(2)));
         assert_eq!(hub.evict_idle(Instant::now() + Duration::from_secs(7200)), 1);
         assert!(hub.get(client, &regular.id).is_some());
@@ -2913,7 +3110,7 @@ pub(crate) mod tests {
         cfg.chat_session_ttl_secs = 0;
         let hub = Hub::new(cfg, "faux", None, None).unwrap();
         assert_eq!(hub.sweep_interval(), Some(Duration::from_secs(60)));
-        hub.create_chat_session(&hub.config.clients[0], SessionRequest::default()).unwrap();
+        hub.create_inner(&hub.config.clients[0], SessionRequest::default(), true).unwrap();
         assert_eq!(hub.evict_idle(Instant::now() + Duration::from_secs(7200)), 0);
     }
 
@@ -2952,6 +3149,7 @@ pub(crate) mod tests {
             assert_eq!(persisted, h.agent.messages().await);
             assert!(!persisted.contains(&Message::user_text("discard this queued message")));
             assert!(hub.submit(client, &h.id, "late".into(), None).is_none());
+            assert!(h.pause().is_none(), "a compaction could start after the shutdown");
         }
         assert!(hub.create_session(client, SessionRequest::default()).err().unwrap().to_string().contains("shutting down"));
         hub.abort_all().await;
@@ -2975,6 +3173,7 @@ pub(crate) mod tests {
         assert!(hub.submit(client, &h.id, "late".into(), None).is_none());
         assert!(settled(&mut rx).await);
         assert!(!h.agent.is_running());
+        assert!(h.pause().is_none(), "a compaction could start after the deletion");
     }
 
     #[tokio::test]
@@ -3001,7 +3200,7 @@ pub(crate) mod tests {
 
     /// 记录所有 span 创建字段与事件字段（含 INFO），用于检查日志里有账号名、没有 key。
     #[derive(Clone, Default)]
-    struct AllFields(Arc<Mutex<Vec<String>>>);
+    pub(crate) struct AllFields(pub(crate) Arc<Mutex<Vec<String>>>);
 
     struct Collect(String);
     impl tracing::field::Visit for Collect {
@@ -3026,7 +3225,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn capture_all() -> (AllFields, tracing::subscriber::DefaultGuard) {
+    pub(crate) fn capture_all() -> (AllFields, tracing::subscriber::DefaultGuard) {
         use tracing_subscriber::layer::SubscriberExt;
         // Keep a second dispatcher alive while capturing. With only one registered dispatcher,
         // a parallel test with no thread-local subscriber can cache `never` for a new callsite.

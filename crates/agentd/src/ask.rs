@@ -85,6 +85,9 @@ pub struct Ask {
     pub message: String,
 }
 
+/// 结果已经输出，不再为附加的 `session_state` 行多等。
+const SESSION_STATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// 收到 `approval_required` 时 ask 怎么做。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ApprovalMode {
@@ -280,6 +283,18 @@ impl Client {
         Ok(v)
     }
 
+    /// `--json` 最后的 `session_state` 行：会话的推理强度、路由与回合信息。取不到就没有这一行，不影响退出码。
+    pub async fn session_state(&self, id: uuid::Uuid) -> Option<Value> {
+        let path = format!("/v1/sessions/{id}");
+        let (status, mut view) = tokio::time::timeout(SESSION_STATE_TIMEOUT, self.request(axum::http::Method::GET, &path, None)).await.ok()?.ok()?;
+        if !status.is_success() || !view.is_object() {
+            return None;
+        }
+        view["type"] = json!("session_state");
+        view["turnsUsed"] = view["turnBudget"]["lastRun"]["turnsUsed"].as_u64().map(Value::from).unwrap_or(json!(0));
+        Some(view)
+    }
+
     /// run 暂停在回合上限（turn_budget_exhausted action=ask，或会话视图 turnBudget.pause）：
     /// --auto-extend-turns N ⇒ POST addTurns N；否则在 stderr 提示如何延长 / 停止。失败只在 stderr 提示。
     async fn handle_turn_pause(&self, session_id: Option<&str>, event: &Value) {
@@ -387,15 +402,11 @@ impl Client {
             }
             outcome.finish()
         };
-        tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), request)
-            .await
-            .map_err(|_| anyhow::anyhow!("ask timed out after {timeout_secs} seconds; server-side work may still be running"))?
+        within(timeout_secs, request).await
     }
 
     pub async fn ask_async(&self, message: &str, profile: Option<&str>, session: Option<&str>, timeout_secs: u64) -> anyhow::Result<Value> {
-        tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), self.ask_async_inner(message, profile, session))
-            .await
-            .map_err(|_| anyhow::anyhow!("ask timed out after {timeout_secs} seconds; server-side work may still be running"))?
+        within(timeout_secs, self.ask_async_inner(message, profile, session)).await
     }
 
     async fn ask_async_inner(&self, message: &str, profile: Option<&str>, session: Option<&str>) -> anyhow::Result<Value> {
@@ -443,6 +454,11 @@ impl Client {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
     }
+}
+
+/// `ask --timeout`。
+async fn within<T>(timeout_secs: u64, work: impl std::future::Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), work).await.map_err(|_| anyhow::anyhow!("ask timed out after {timeout_secs} seconds; server-side work may still be running"))?
 }
 
 fn http_error(status: axum::http::StatusCode, body: Option<&Value>) -> anyhow::Error {
@@ -645,7 +661,7 @@ pub async fn run(args: &Ask, data_dir: PathBuf, provider: Option<&str>, model: O
     if let (Some(n), Some(id)) = (args.max_turns, args.session.as_deref()) {
         // 已有会话：先通过 turns 端点设置上限（同时作用于正在进行的 run）
         let sid = uuid::Uuid::parse_str(id).map_err(|_| anyhow::anyhow!("invalid session id '{id}' (expected a UUID)"))?;
-        let v = client.post_turns(&sid.to_string(), &json!({"maxTurns": n})).await?;
+        let v = within(args.timeout, client.post_turns(&sid.to_string(), &json!({"maxTurns": n}))).await?;
         eprintln!("[turns] session {sid}: maxTurns {} -> {}", v["previous"], v["maxTurns"]);
     }
     client.provider = provider.map(str::to_owned);
@@ -694,18 +710,13 @@ pub async fn run(args: &Ask, data_dir: PathBuf, provider: Option<&str>, model: O
             writeln!(stdout)?;
             stdout.flush()?;
         } else if let Some(id) = session_id.as_deref().and_then(|id| uuid::Uuid::parse_str(id).ok()) {
-            // 结束时附上会话的推理强度、路由与回合信息（失败不影响退出码）。
-            if let Ok((status, mut view)) = client.request(axum::http::Method::GET, &format!("/v1/sessions/{id}"), None).await {
-                if status.is_success() && view.is_object() {
-                    view["type"] = json!("session_state");
-                    view["turnsUsed"] = view["turnBudget"]["lastRun"]["turnsUsed"].as_u64().map(Value::from).unwrap_or(json!(0));
-                    if limit.is_some() {
-                        view["stopReason"] = json!("max_turns");
-                        view["canContinue"] = json!(true);
-                    }
-                    writeln!(stdout, "{view}")?;
-                    stdout.flush()?;
+            if let Some(mut view) = client.session_state(id).await {
+                if limit.is_some() {
+                    view["stopReason"] = json!("max_turns");
+                    view["canContinue"] = json!(true);
                 }
+                writeln!(stdout, "{view}")?;
+                stdout.flush()?;
             }
         }
         let outcome = result?;

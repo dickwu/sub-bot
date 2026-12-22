@@ -4,16 +4,18 @@ use crate::{
     issues::{IssueEvent, IssueScope, Reporter, Severity},
     webhook::{Deliverer, DeliveryState, DeliveryStatus, RetryPolicy, WebhookTarget},
 };
+use agent_core::blocking::{in_place, run_in_place, BlockingError};
 use anyhow::Result;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
-    io::Write,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug)]
 pub struct DataDirLocked {
@@ -46,13 +48,17 @@ type DeliveryLane = (Option<String>, String);
 pub struct Store {
     pub tasks: Mutex<HashMap<String, Task>>,
     deliveries: Mutex<HashMap<String, Delivery>>,
-    journals: Option<Journals>,
+    journals: Option<Arc<Journals>>,
     lanes: Mutex<HashMap<DeliveryLane, Arc<tokio::sync::Mutex<()>>>>,
     workers: Mutex<Vec<tokio::task::AbortHandle>>,
     corrupt_journals: Mutex<Vec<&'static str>>,
 }
 
+/// Lock order: `delivery_file`, `task_file`, then the in-memory maps. A writer changes memory only
+/// while it holds the journal, so records reach the disk in the order the changes were made. The maps
+/// are never locked during a write: fsync can take long, and reading a task must not wait for it.
 struct Journals {
+    task_path: PathBuf,
     task_file: Mutex<File>,
     delivery_file: Mutex<File>,
     // Keep the same inode locked until all journal handles have been closed. Never unlink it.
@@ -101,13 +107,23 @@ fn load<T: DeserializeOwned>(path: &Path) -> Result<(Vec<T>, bool)> {
     Ok((records, false))
 }
 
-fn append<T: Serialize>(file: &Mutex<File>, value: &T) -> Result<()> {
-    let mut bytes = serde_json::to_vec(value)?;
-    bytes.push(b'\n');
-    let mut file = file.lock().unwrap();
-    file.write_all(&bytes)?;
+fn append<T: Serialize>(file: &mut File, value: &T) -> Result<()> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    agent_session::append_line(file, &line)?;
     file.sync_data()?;
     Ok(())
+}
+
+/// Appends a task that has not been accepted yet. If that fails, or `rejected` is cancelled in the meantime, the
+/// record is expired at once: the next start must not report the task as interrupted.
+fn append_new_task(file: &mut File, task: Task, rejected: &CancellationToken) -> Result<()> {
+    let saved = append(file, &task);
+    // Without a successful sync the record may still have reached the disk.
+    if saved.is_err() || rejected.is_cancelled() {
+        append(file, &task.expired())?;
+    }
+    saved
 }
 
 fn compact<T: Serialize>(dir: &Path, name: &str, records: impl Iterator<Item = T>) -> Result<File> {
@@ -115,14 +131,25 @@ fn compact<T: Serialize>(dir: &Path, name: &str, records: impl Iterator<Item = T
     let temporary = dir.join(format!("{name}.tmp"));
     let file = private_file(&temporary)?;
     file.set_len(0)?;
-    let file = Mutex::new(file);
+    // The journal is replaced atomically below, so one sync for all records is enough.
+    let mut out = BufWriter::new(file);
     for record in records {
-        append(&file, &record)?;
+        serde_json::to_writer(&mut out, &record)?;
+        out.write_all(b"\n")?;
     }
-    file.lock().unwrap().sync_all()?;
+    out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     std::fs::rename(temporary, &path)?;
     File::open(dir)?.sync_all()?;
     private_file(&path)
+}
+
+fn apply_delivery(task: &mut Task, index: usize, status: &DeliveryStatus) {
+    if let Some(target) = task.deliveries.get_mut(index) {
+        target.status = status.clone();
+    }
+    if index == 0 && status.event == "task.completed" && status.state != DeliveryState::Pending {
+        task.delivery = Some(status.clone());
+    }
 }
 
 impl Store {
@@ -177,12 +204,7 @@ impl Store {
         for delivery in deliveries.values() {
             if let (Some(id), Some(index)) = (&delivery.task_id, delivery.index) {
                 if let Some(task) = tasks.get_mut(id) {
-                    if let Some(target) = task.deliveries.get_mut(index) {
-                        target.status = delivery.status.clone();
-                    }
-                    if index == 0 && delivery.status.event == "task.completed" && delivery.status.state != DeliveryState::Pending {
-                        task.delivery = Some(delivery.status.clone());
-                    }
+                    apply_delivery(task, index, &delivery.status);
                 }
             }
         }
@@ -192,12 +214,13 @@ impl Store {
         Ok(Arc::new(Self {
             tasks: Mutex::new(tasks),
             deliveries: Mutex::new(deliveries),
-            journals: Some(Journals {
+            journals: Some(Arc::new(Journals {
+                task_path: dir.join("tasks.jsonl"),
                 task_file: Mutex::new(task_file),
                 delivery_file: Mutex::new(delivery_file),
                 #[cfg(unix)]
                 _lock: lock,
-            }),
+            })),
             lanes: Mutex::new(HashMap::new()),
             workers: Mutex::new(vec![]),
             corrupt_journals: Mutex::new(corrupt_journals),
@@ -213,11 +236,44 @@ impl Store {
         }
     }
 
+    /// Journals a task that is not registered in `tasks`; use [`Self::update_task`] for the others.
     pub fn save_task(&self, task: &Task) -> Result<()> {
-        if let Some(journals) = &self.journals {
-            append(&journals.task_file, task)?;
-        }
-        Ok(())
+        let Some(journals) = &self.journals else { return Ok(()) };
+        in_place(|| append(&mut journals.task_file.lock().unwrap(), task))
+    }
+
+    /// Journals a task before it is accepted, waiting at most `limit`. If that fails or the time runs out, the task
+    /// must be rejected: the stuck write then skips the record, or expires it at once if it is already on its way.
+    pub fn save_new_task(&self, task: &Task, limit: Duration) -> Result<Result<()>, BlockingError> {
+        let Some(journals) = self.journals.clone() else { return Ok(Ok(())) };
+        let (path, task) = (journals.task_path.clone(), task.clone());
+        run_in_place(&path, limit, move |rejected| {
+            let mut file = journals.task_file.lock().unwrap();
+            if rejected.is_cancelled() {
+                return Ok(());
+            }
+            append_new_task(&mut file, task, rejected)
+        })
+    }
+
+    /// Journals that a task saved by [`Self::save_new_task`] was not accepted after all.
+    pub fn discard_task(&self, task: Task) -> Result<()> {
+        self.save_task(&task.expired())
+    }
+
+    /// Changes a registered task and journals the result. The change is kept if the write fails.
+    pub fn update_task(&self, id: &str, change: impl FnOnce(&mut Task)) -> Option<(Task, Result<()>)> {
+        in_place(|| {
+            let mut file = self.journals.as_ref().map(|j| j.task_file.lock().unwrap());
+            let task = {
+                let mut tasks = self.tasks.lock().unwrap();
+                let task = tasks.get_mut(id)?;
+                change(task);
+                task.clone()
+            };
+            let saved = file.as_mut().map_or(Ok(()), |file| append(file, &task));
+            Some((task, saved))
+        })
     }
 
     pub fn pending(&self) -> Vec<Delivery> {
@@ -225,27 +281,22 @@ impl Store {
     }
 
     pub fn save_delivery(&self, delivery: &Delivery) -> Result<()> {
-        let mut deliveries = self.deliveries.lock().unwrap();
-        if let Some(journals) = &self.journals {
-            append(&journals.delivery_file, delivery)?;
-        }
-        if delivery.status.state == DeliveryState::Pending {
-            deliveries.insert(delivery.status.delivery_id.clone(), delivery.clone());
-        } else {
-            deliveries.remove(&delivery.status.delivery_id);
-        }
-        if let (Some(id), Some(index)) = (&delivery.task_id, delivery.index) {
-            if let Some(task) = self.tasks.lock().unwrap().get_mut(id) {
-                if let Some(target) = task.deliveries.get_mut(index) {
-                    target.status = delivery.status.clone();
-                }
-                if index == 0 && delivery.status.event == "task.completed" && delivery.status.state != DeliveryState::Pending {
-                    task.delivery = Some(delivery.status.clone());
-                }
-                self.save_task(task)?;
+        in_place(|| {
+            let mut file = self.journals.as_ref().map(|j| j.delivery_file.lock().unwrap());
+            if let Some(file) = &mut file {
+                append(file, delivery)?;
             }
-        }
-        Ok(())
+            {
+                let mut deliveries = self.deliveries.lock().unwrap();
+                if delivery.status.state == DeliveryState::Pending {
+                    deliveries.insert(delivery.status.delivery_id.clone(), delivery.clone());
+                } else {
+                    deliveries.remove(&delivery.status.delivery_id);
+                }
+            }
+            let (Some(id), Some(index)) = (&delivery.task_id, delivery.index) else { return Ok(()) };
+            self.update_task(id, |task| apply_delivery(task, index, &delivery.status)).map_or(Ok(()), |(_, saved)| saved)
+        })
     }
 
     pub fn start(self: &Arc<Self>, delivery: Delivery, target: Option<WebhookTarget>, reporter: &Arc<Reporter>, policy: RetryPolicy) {
@@ -272,7 +323,7 @@ impl Store {
                 }
             };
             let status = if let Some(target) = &target {
-                Deliverer::new(agent_ai::http::client(), policy).resume(target, &delivery.payload, delivery.status.clone(), &update).await
+                Deliverer::new(policy).resume(target, &delivery.payload, delivery.status.clone(), &update).await
             } else {
                 let mut status = delivery.status.clone();
                 status.state = DeliveryState::Failed;
@@ -295,6 +346,29 @@ impl Store {
         workers.push(worker.abort_handle());
     }
 
+    /// 占住任务 journal，模拟一次迟迟不返回的 fsync；丢弃返回值时放行。
+    #[cfg(test)]
+    pub(crate) fn stall_task_journal(self: &Arc<Self>) -> std::sync::mpsc::Sender<()> {
+        let store = self.clone();
+        crate::hung_fs_tests::stall(move |wait| {
+            let _file = store.journals.as_ref().unwrap().task_file.lock().unwrap();
+            wait();
+        })
+    }
+
+    /// 之后写任务 journal 都会出错。
+    #[cfg(test)]
+    pub(crate) fn break_task_journal(&self) {
+        let journals = self.journals.as_ref().unwrap();
+        *journals.task_file.lock().unwrap() = File::open(&journals.task_path).unwrap();
+    }
+
+    /// 有新任务停在 [`Self::save_new_task`] 里，还没有写完。
+    #[cfg(test)]
+    pub(crate) fn is_saving_new_task(&self) -> bool {
+        self.journals.as_ref().is_some_and(|journals| Arc::strong_count(journals) > 1)
+    }
+
     pub async fn flush(&self) {
         while self.workers.lock().unwrap().iter().any(|w| !w.is_finished()) {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -313,7 +387,7 @@ impl Drop for Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hub::TaskStatus;
+    use crate::{hub::TaskStatus, sessions_tests::reopen};
     use serde_json::json;
 
     #[cfg(unix)]
@@ -337,7 +411,7 @@ mod tests {
         let other = Store::open(&data_dir.join("other/state"), ttl).unwrap();
         drop(other);
         drop(retained);
-        let reopened = Store::open(&dir, ttl).unwrap();
+        let reopened = reopen(|| Store::open(&dir, ttl));
         assert_eq!(std::fs::metadata(dir.join("lock")).unwrap().ino(), metadata.ino());
         assert!(std::fs::read(dir.join("tasks.jsonl")).unwrap().is_empty());
         drop(reopened);
@@ -373,7 +447,7 @@ mod tests {
         store.save_delivery(&delivery).unwrap();
         drop(store);
         private_file(&dir.join("tasks.jsonl")).unwrap().write_all(b"{torn").unwrap();
-        let store = Store::open(&dir, Duration::from_secs(60)).unwrap();
+        let store = reopen(|| Store::open(&dir, Duration::from_secs(60)));
         assert_eq!(store.tasks.lock().unwrap()["task"].status, TaskStatus::Succeeded);
         assert_eq!(store.pending().len(), 1);
         assert_eq!(store.pending()[0].status.attempts, 2);
@@ -390,10 +464,45 @@ mod tests {
         task.finished_at = Some(0);
         store.save_task(&task).unwrap();
         drop(store);
-        let store = Store::open(&dir, Duration::from_secs(60)).unwrap();
+        let store = reopen(|| Store::open(&dir, Duration::from_secs(60)));
         assert!(store.tasks.lock().unwrap().is_empty());
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn new_task(id: &str) -> Task {
+        serde_json::from_value(json!({
+            "taskId": id, "owner": "client", "sessionId": "session", "status": "running", "createdAt": 0,
+            "finishedAt": null, "result": null, "error": null, "delivery": null, "deliveries": []
+        }))
+        .unwrap()
+    }
+
+    /// Reads the task records of a journal as (task id, finished at).
+    fn task_records(journal: impl std::io::Read) -> Vec<(String, Option<u64>)> {
+        use std::io::{BufRead, BufReader};
+        let tasks = BufReader::new(journal).lines().map(|line| serde_json::from_str::<Task>(&line.unwrap()).unwrap());
+        tasks.map(|task| (task.task_id, task.finished_at)).collect()
+    }
+
+    #[test]
+    fn a_task_rejected_while_it_is_written_is_expired_in_the_journal() {
+        let path = std::env::temp_dir().join(format!("sub-bot-rejected-{}", uuid::Uuid::new_v4()));
+        let rejected = CancellationToken::new();
+        rejected.cancel();
+        append_new_task(&mut private_file(&path).unwrap(), new_task("late"), &rejected).unwrap();
+        assert_eq!(task_records(File::open(&path).unwrap()), [("late".into(), None), ("late".into(), Some(0))]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// The record can reach the disk although fsync failed. A pipe takes lines but cannot be synced.
+    #[test]
+    fn a_task_that_cannot_be_synced_is_expired_in_the_journal() {
+        let (journal, writer) = std::io::pipe().unwrap();
+        let mut file = File::from(std::os::fd::OwnedFd::from(writer));
+        append_new_task(&mut file, new_task("unsynced"), &CancellationToken::new()).unwrap_err();
+        drop(file);
+        assert_eq!(task_records(journal), [("unsynced".into(), None), ("unsynced".into(), Some(0))]);
     }
 
     #[tokio::test]
@@ -432,7 +541,7 @@ mod tests {
                 std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o644)).unwrap();
             }
         }
-        let store = Store::open(&dir, Duration::from_secs(60)).unwrap();
+        let store = reopen(|| Store::open(&dir, Duration::from_secs(60)));
         assert_eq!(store.tasks.lock().unwrap().len(), 1);
         assert!(store.tasks.lock().unwrap().contains_key("before"));
         assert_eq!(store.pending().len(), 1);
@@ -465,7 +574,7 @@ mod tests {
         assert_eq!(events[0].severity, Severity::Error);
         assert_eq!(events[0].details["journals"], json!(["tasks.jsonl", "deliveries.jsonl"]));
         drop(store);
-        let store = Store::open(&dir, Duration::from_secs(60)).unwrap();
+        let store = reopen(|| Store::open(&dir, Duration::from_secs(60)));
         assert_eq!(store.tasks.lock().unwrap().len(), 1);
         assert_eq!(store.pending().len(), 1);
         assert!(store.corrupt_journals.lock().unwrap().is_empty());

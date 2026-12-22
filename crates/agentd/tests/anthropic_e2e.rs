@@ -170,6 +170,7 @@ async fn anthropic_cli_tool_round_trip_streams_before_completion() {
             let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(reply["text"], "Final reply: hi");
             assert_eq!(reply["totalUsage"]["cacheWrite"], 62);
+            assert_eq!(reply["totalUsage"]["cacheWrite5m"], 62);
             assert_eq!(reply["usage"]["cacheWrite"], 32);
             assert_eq!(reply["reasoningEffort"], "minimal"); // Unknown Claude levels pass through using adaptive thinking.
             assert_eq!(reply["requestedReasoningEffort"], "minimal");

@@ -6,6 +6,7 @@ use axum::{
     routing::{get, post},
     Router,
 };
+use futures::StreamExt;
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},

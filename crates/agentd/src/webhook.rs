@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::{
     fmt,
+    sync::OnceLock,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -54,16 +55,20 @@ impl Default for RetryPolicy {
     }
 }
 
+/// Shared by all deliveries, so that a series of them to one receiver (progress events) reuses its connection.
+/// Never follows redirects: they would leak signed payloads to another origin. `None` if it cannot be built.
+fn http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT.get_or_init(|| agent_ai::http::client_builder().redirect(reqwest::redirect::Policy::none()).build().ok()).as_ref()
+}
+
 pub struct Deliverer {
-    // Keep construction fallible internally: the shared constructor cannot return a Result.
-    http: Result<reqwest::Client, reqwest::Error>,
     policy: RetryPolicy,
 }
 
 impl Deliverer {
-    pub fn new(_http: reqwest::Client, policy: RetryPolicy) -> Self {
-        // A supplied client may follow redirects (and leak signed payloads to another origin).
-        Self { http: agent_ai::http::client_builder().redirect(reqwest::redirect::Policy::none()).build(), policy }
+    pub fn new(policy: RetryPolicy) -> Self {
+        Self { policy }
     }
 
     /// Delivers one event, with a stable UUID and body across retries. Calls `on_update` after
@@ -114,8 +119,8 @@ impl Deliverer {
                 on_update(&status);
             }
             let mut retry_after = None;
-            let retry = match (&self.http, &body) {
-                (Ok(http), Ok(body)) => {
+            let retry = match (http_client(), &body) {
+                (Some(http), Ok(body)) => {
                     let timestamp = unix_seconds();
                     let mut request = http
                         .post(&target.url)
@@ -157,7 +162,7 @@ impl Deliverer {
                         }
                     }
                 }
-                (Err(_), _) => {
+                (None, _) => {
                     status.last_error = Some("webhook HTTP client initialization failed".into());
                     false
                 }
@@ -394,9 +399,35 @@ mod tests {
     async fn deliver(receiver: Receiver, policy: RetryPolicy) -> (DeliveryStatus, Vec<DeliveryStatus>) {
         let (target, _server) = server(receiver).await;
         let updates = Mutex::new(Vec::new());
-        let deliverer = Deliverer::new(agent_ai::http::client(), policy);
+        let deliverer = Deliverer::new(policy);
         let status = deliverer.deliver(&target, "task.done", &serde_json::json!({"ok": true}), &|status| updates.lock().unwrap().push(status.clone())).await;
         (status, updates.into_inner().unwrap())
+    }
+
+    /// 进度事件会一个接一个发给同一个接收方，不应每次都重新握手。
+    #[tokio::test]
+    async fn deliveries_to_the_same_receiver_share_a_connection() {
+        use axum::extract::ConnectInfo;
+        use std::net::SocketAddr;
+        let peers: Arc<Mutex<HashSet<SocketAddr>>> = Arc::default();
+        let seen = peers.clone();
+        let app = Router::new().route(
+            "/hook",
+            post(move |ConnectInfo(peer): ConnectInfo<SocketAddr>| {
+                seen.lock().unwrap().insert(peer);
+                async { StatusCode::NO_CONTENT }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = WebhookTarget { url: format!("http://{}/hook", listener.local_addr().unwrap()), secret: None };
+        let _server = Server(tokio::spawn(async move { axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() }));
+        for _ in 0..3 {
+            // 机器繁忙时一次超时会换掉连接，与这里要测的无关
+            let deliverer = Deliverer::new(RetryPolicy { attempt_timeout: Duration::from_secs(10), ..policy() });
+            let status = deliverer.deliver(&target, "task.progress", &serde_json::json!({"ok": true}), &|_| {}).await;
+            assert_eq!(status.state, DeliveryState::Delivered);
+        }
+        assert_eq!(peers.lock().unwrap().len(), 1, "one connection per delivery");
     }
 
     #[tokio::test]
@@ -472,7 +503,7 @@ mod tests {
                 receiver.retry_after = Some("Wed, 21 Oct 2015 07:28:00 GMT");
                 let (target, _server) = server(receiver.clone()).await;
                 let policy = RetryPolicy { initial_backoff: Duration::from_secs(30), max_backoff: Duration::from_secs(60), ..policy() };
-                let deliverer = Deliverer::new(agent_ai::http::client(), policy);
+                let deliverer = Deliverer::new(policy);
                 let updates = Mutex::new(Vec::new());
                 let on_update = |status: &DeliveryStatus| updates.lock().unwrap().push(status.clone());
                 let payload = serde_json::json!({"ok": true});
@@ -529,7 +560,7 @@ mod tests {
         let mut receiver = Receiver::new(vec![500]);
         receiver.delay = Duration::from_millis(100);
         let (target, _server) = server(receiver.clone()).await;
-        let task = tokio::spawn(async move { Deliverer::new(agent_ai::http::client(), policy()).deliver(&target, "task.done", &serde_json::json!({"ok": true}), &|_| {}).await });
+        let task = tokio::spawn(async move { Deliverer::new(policy()).deliver(&target, "task.done", &serde_json::json!({"ok": true}), &|_| {}).await });
         tokio::time::timeout(Duration::from_secs(2), async {
             while receiver.seen.lock().unwrap().is_empty() {
                 tokio::time::sleep(Duration::from_millis(1)).await;

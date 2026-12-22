@@ -7,7 +7,7 @@
 //!
 //! 结果先按文件收集再按路径排序，输出稳定；路径相对于会话 cwd（可直接传给 read / edit）。
 //! 搜索路径与其它文件工具一样经 [`resolve_in_root`] 做词法检查；遍历不跟随符号链接，但不校验起始路径的物理边界。
-use super::fs::resolve_in_root;
+use super::fs::{on_blocking_thread, resolve_in_root};
 use agent_core::{AgentTool, ToolResult, UpdateSink};
 use anyhow::{anyhow, bail, Context, Result};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 /// 单次结果的总字节上限（与 bash/read 相同量级）。
@@ -32,6 +32,8 @@ const FIND_DEFAULT_LIMIT: u64 = 200;
 const FIND_MAX_LIMIT: u64 = 5000;
 /// 读取失败（权限等）只汇总，最多附带几条示例。
 const MAX_PROBLEM_SAMPLES: usize = 3;
+/// 整次搜索的时限：容得下大仓库的冷缓存遍历，又不会让卡住的路径永久占住会话。
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(300);
 
 // ---------- 参数解析 ----------
 
@@ -77,11 +79,16 @@ fn limit_arg(args: &Value, default: u64, cap: u64) -> Result<usize> {
     Ok(limit.min(cap) as usize)
 }
 
-/// 解析 `path`（默认 cwd），与其它 fs 工具共用 [`resolve_in_root`]，并要求路径存在。
+/// `path` 参数（默认 cwd）对应的绝对路径，与其它 fs 工具共用 [`resolve_in_root`]。只做词法检查，不访问文件系统。
+fn search_tree(root: &Path, args: &Value) -> Result<PathBuf> {
+    resolve_in_root(root, opt_str(args, "path")?.unwrap_or("."))
+}
+
+/// 同 [`search_tree`]，并要求路径存在。
 fn search_root(root: &Path, args: &Value) -> Result<(PathBuf, String)> {
     let arg = opt_str(args, "path")?.unwrap_or(".");
     // 规范化掉 `.` 分量（`root/./src` → `root/src`）：ignore 的 glob 覆盖按字节前缀剥离 root，不会跳过 `.`。
-    let path = normalized(&resolve_in_root(root, arg)?);
+    let path = normalized(&search_tree(root, args)?);
     if !path.exists() {
         bail!("path not found: {arg}");
     }
@@ -207,13 +214,10 @@ impl<T> Ranked<T> {
     }
 }
 
-/// 在阻塞线程池上运行搜索；future 被丢弃或会话中止时通过子 token 让遍历尽快退出。
-async fn run_blocking<T: Send + 'static>(cancel: &CancellationToken, f: impl FnOnce(&CancellationToken) -> T + Send + 'static) -> Result<T> {
-    let token = cancel.child_token();
-    let _guard = token.clone().drop_guard();
-    let span = tracing::Span::current();
-    let out = tokio::task::spawn_blocking(move || span.in_scope(|| f(&token))).await.context("search task failed")?;
-    Ok(out)
+/// 在阻塞线程上解析参数（含检查起始路径）并遍历；超时、中止或 future 被丢弃时，遍历经 token 尽快退出。
+/// 以 `<起始路径>/**` 登记：遍历卡在某个子路径上，不代表起始目录本身不可用。
+async fn search<T: Send + 'static>(tool: &str, tree: &Path, cancel: &CancellationToken, op: impl FnOnce(&CancellationToken) -> Result<T> + Send + 'static) -> Result<T> {
+    on_blocking_thread(&tree.join("**"), SEARCH_TIMEOUT, cancel, op).await.map_err(|e| if cancel.is_cancelled() { anyhow!("{tool} aborted") } else { e })
 }
 
 // ---------- grep ----------
@@ -622,29 +626,32 @@ impl AgentTool for GrepTool {
     }
     async fn execute(&self, _id: &str, args: Value, cancel: CancellationToken, _u: UpdateSink) -> Result<ToolResult> {
         let root = normalized(&self.root);
-        let o = GrepOpts::parse(&root, &args)?;
-        let span = tracing::debug_span!(
-            "grep",
-            // 只记录正则长度不记原文（与日志约定一致：工具参数可能含敏感文本）
-            pattern_chars = opt_str(&args, "pattern")?.map_or(0, |p| p.chars().count()),
-            root = %o.path_arg,
-            mode = ?o.mode,
-            globs = ?o.globs,
-            types = ?o.types,
-            ignore_case = ?o.ignore_case,
-            smart_case = o.smart_case,
-            fixed_strings = o.fixed_strings,
-            word = o.word,
-            multiline = o.multiline,
-            before = o.before,
-            after = o.after,
-            hidden = o.walk.hidden,
-            no_ignore = o.walk.no_ignore,
-            max_count = ?o.max_count,
-            limit = o.limit,
-        );
-        use tracing::Instrument;
-        let (text, details) = run_blocking(&cancel, move |token| run_grep(&root, &o, token)).instrument(span).await??;
+        let tree = search_tree(&root, &args)?;
+        let (text, details) = search("grep", &tree, &cancel, move |token| {
+            let o = GrepOpts::parse(&root, &args)?;
+            let span = tracing::debug_span!(
+                "grep",
+                // 只记录正则长度不记原文（与日志约定一致：工具参数可能含敏感文本）
+                pattern_chars = opt_str(&args, "pattern")?.map_or(0, |p| p.chars().count()),
+                root = %o.path_arg,
+                mode = ?o.mode,
+                globs = ?o.globs,
+                types = ?o.types,
+                ignore_case = ?o.ignore_case,
+                smart_case = o.smart_case,
+                fixed_strings = o.fixed_strings,
+                word = o.word,
+                multiline = o.multiline,
+                before = o.before,
+                after = o.after,
+                hidden = o.walk.hidden,
+                no_ignore = o.walk.no_ignore,
+                max_count = ?o.max_count,
+                limit = o.limit,
+            );
+            span.in_scope(|| run_grep(&root, &o, token))
+        })
+        .await?;
         let mut r = ToolResult::text(text);
         r.details = details;
         Ok(r)
@@ -785,10 +792,13 @@ impl AgentTool for FindTool {
     }
     async fn execute(&self, _id: &str, args: Value, cancel: CancellationToken, _u: UpdateSink) -> Result<ToolResult> {
         let root = normalized(&self.root);
-        let o = FindOpts::parse(&root, &args)?;
-        let span = tracing::debug_span!("find", pattern = %o.pattern, root = %o.path_arg, kind = ?o.kind, hidden = o.walk.hidden, no_ignore = o.walk.no_ignore, max_depth = ?o.walk.max_depth, limit = o.limit);
-        use tracing::Instrument;
-        let (text, details) = run_blocking(&cancel, move |token| run_find(&root, &o, token)).instrument(span).await??;
+        let tree = search_tree(&root, &args)?;
+        let (text, details) = search("find", &tree, &cancel, move |token| {
+            let o = FindOpts::parse(&root, &args)?;
+            let span = tracing::debug_span!("find", pattern = %o.pattern, root = %o.path_arg, kind = ?o.kind, hidden = o.walk.hidden, no_ignore = o.walk.no_ignore, max_depth = ?o.walk.max_depth, limit = o.limit);
+            span.in_scope(|| run_find(&root, &o, token))
+        })
+        .await?;
         let mut r = ToolResult::text(text);
         r.details = details;
         Ok(r)

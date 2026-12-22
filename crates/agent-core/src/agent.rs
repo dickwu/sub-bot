@@ -34,7 +34,7 @@ impl Agent {
         Arc::new(Self { config, messages: Mutex::new(history), events, state: Mutex::new(State::default()) })
     }
 
-    /// 请在提交之前订阅，避免漏掉快速完成的事件。
+    /// 从现在起的所有事件。只关心某次提交的结果时，用 [`Agent::submit_with`] 返回的订阅。
     pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
         self.events.subscribe()
     }
@@ -44,20 +44,20 @@ impl Agent {
     }
 
     pub fn submit(self: &Arc<Self>, message: Message, mode: Option<&str>) -> Disposition {
-        self.submit_with(message, mode, |_| {})
+        self.submit_with(message, mode, |_| {}).0
     }
 
-    /// 原子地启动或排队。on_messages 在每段循环结束后调用，可用于持久化；排队时使用当前 run 的回调。
-    pub fn submit_with(self: &Arc<Self>, message: Message, mode: Option<&str>, on_messages: impl Fn(Vec<Message>) + Send + 'static) -> Disposition {
+    /// 原子地启动或排队，并返回从这次提交开始的事件。on_messages 在每段循环结束后调用，可用于持久化；排队时使用当前 run 的回调。
+    ///
+    /// 订阅与提交在同一次 state 加锁内完成，而 `agent_settled` 也只在锁内发送：既不会漏掉很快结束的 run 的事件，
+    /// 也不会把上一个 run 的 `agent_settled` 当成这次提交的。
+    pub fn submit_with(self: &Arc<Self>, message: Message, mode: Option<&str>, on_messages: impl Fn(Vec<Message>) + Send + 'static) -> (Disposition, broadcast::Receiver<AgentEvent>) {
         let mut state = self.state.lock().unwrap();
+        let events = self.events.subscribe();
         if state.cancel.is_some() {
-            return if mode == Some("steer") {
-                self.config.steering.lock().unwrap().push_back(message);
-                Disposition::QueuedSteer
-            } else {
-                self.config.follow_up.lock().unwrap().push_back(message);
-                Disposition::QueuedFollowUp
-            };
+            let (queue, disposition) = if mode == Some("steer") { (&self.config.steering, Disposition::QueuedSteer) } else { (&self.config.follow_up, Disposition::QueuedFollowUp) };
+            queue.lock().unwrap().push_back(message);
+            return (disposition, events);
         }
         let token = CancellationToken::new();
         state.cancel = Some(token.clone());
@@ -145,7 +145,8 @@ impl Agent {
                     token.cancel();
                     this.config.steering.lock().unwrap_or_else(|e| e.into_inner()).clear();
                     this.config.follow_up.lock().unwrap_or_else(|e| e.into_inner()).clear();
-                    this.state.lock().unwrap_or_else(|e| e.into_inner()).cancel = None;
+                    let mut state = this.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.cancel = None;
                     settled.cancel();
                     let _ = this.events.send(AgentEvent::RunOutcome { kind: "task_panic".into() });
                     let _ = this.events.send(AgentEvent::AgentSettled { aborted: false });
@@ -153,16 +154,16 @@ impl Agent {
             }
             .in_current_span(),
         );
-        Disposition::Started
+        (Disposition::Started, events)
     }
 
     /// 兼容等待式调用：Started 时等待整个 run 并返回新增消息；None 表示已排队，而非启动失败。
     pub async fn prompt(self: &Arc<Self>, message: Message) -> Option<Vec<Message>> {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        if self.submit_with(message, None, move |messages| {
+        let (disposition, _) = self.submit_with(message, None, move |messages| {
             let _ = tx.send(messages);
-        }) != Disposition::Started
-        {
+        });
+        if disposition != Disposition::Started {
             return None;
         }
         let mut out = vec![];
@@ -189,6 +190,10 @@ impl Agent {
     }
     pub async fn messages(&self) -> Vec<Message> {
         self.messages.lock().unwrap().clone()
+    }
+    /// 上下文里的消息数（不复制消息）。
+    pub fn message_count(&self) -> usize {
+        self.messages.lock().unwrap().len()
     }
 
     /// 替换整个上下文（例如手动压缩）。只应在持有 [`ExclusiveGuard`] 时调用，不能与 run 并发。

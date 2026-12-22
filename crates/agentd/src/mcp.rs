@@ -11,6 +11,7 @@
 //! stdio 子进程由这里自己 spawn（独立进程组，便于整组结束 `npx` 之类的包装进程，并拿到退出状态），
 //! 用 rmcp 的 async-rw 传输接入；HTTP 用 rmcp 的 streamable HTTP 客户端（reqwest 0.13 + rustls/ring + webpki-roots）。
 pub mod config;
+mod stderr;
 #[cfg(test)]
 mod tests;
 pub mod tool;
@@ -23,7 +24,7 @@ use crate::{
     hub::Hub,
     issues::{IssueEvent, Reporter, Severity},
 };
-use agent_core::AgentTool;
+use agent_core::{blocking, AgentTool};
 use rmcp::{
     model::{CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation, ProtocolVersion},
     service::{NotificationContext, RunningService, ServiceError},
@@ -47,9 +48,8 @@ const BACKOFF_SECS: &[u64] = &[1, 2, 5];
 /// 每个窗口内最多重启次数
 const MAX_RESTARTS: usize = 5;
 const RESTART_WINDOW: Duration = Duration::from_secs(300);
-/// 保留的 stderr 行数 / 每行长度
+/// 保留的 stderr 行数
 const STDERR_LINES: usize = 20;
-const STDERR_LINE_MAX: usize = 500;
 /// 错误 / issue 里附带的 stderr 行数
 const STDERR_IN_ERROR: usize = 5;
 /// 主动关闭时等子进程退出的时间
@@ -149,6 +149,30 @@ impl Conn {
     }
 }
 
+/// 正在建立连接。没有完成就被放弃（工具调用中止、服务关闭）⇒ 恢复原来的状态：
+/// 停在 `Connecting` 的服务器不会再自动重连，之后创建的会话就一直没有它的工具。
+struct Connecting<'a> {
+    state: &'a Mutex<State>,
+    before: Status,
+}
+
+impl<'a> Connecting<'a> {
+    fn begin(state: &'a Mutex<State>) -> Self {
+        let before = std::mem::replace(&mut state.lock().unwrap().status, Status::Connecting);
+        Self { state, before }
+    }
+}
+
+impl Drop for Connecting<'_> {
+    fn drop(&mut self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // 连接成功时已经是 Ready；连接失败由调用方随后记为 Failed
+        if st.status == Status::Connecting {
+            st.status = self.before;
+        }
+    }
+}
+
 /// 一次调用借用的连接。
 struct Lease {
     peer: Peer<RoleClient>,
@@ -163,6 +187,8 @@ pub(crate) struct Server {
     issues: Arc<Reporter>,
     weak: Weak<Server>,
     slot: tokio::sync::Mutex<Option<Conn>>,
+    /// 关闭后不再重连；正在进行的后台重连立即放弃
+    closing: CancellationToken,
     state: Mutex<State>,
     generation: AtomicU64,
     /// 已登记到 issue 脱敏表的密钥（避免重复登记）
@@ -195,6 +221,7 @@ impl Server {
             issues,
             weak: weak.clone(),
             slot: tokio::sync::Mutex::new(None),
+            closing: CancellationToken::new(),
             state: Mutex::new(State {
                 status,
                 tools: Arc::new(vec![]),
@@ -369,7 +396,7 @@ impl Server {
 
     /// 后台重连（会话创建时发现服务器不可用）：只在退避已过、没有其它连接进行中时尝试，不等待。
     fn reconnect_in_background(&self) {
-        if !matches!(self.status(), Status::Failed | Status::Crashed) || !self.restart_delay().is_ok_and(|d| d.is_zero()) {
+        if self.closing.is_cancelled() || !matches!(self.status(), Status::Failed | Status::Crashed) || !self.restart_delay().is_ok_and(|d| d.is_zero()) {
             return;
         }
         let (Some(server), Ok(handle)) = (self.weak.upgrade(), tokio::runtime::Handle::try_current()) else { return };
@@ -377,21 +404,21 @@ impl Server {
             if server.slot.try_lock().is_err() {
                 return;
             }
-            let _ = server.ensure(&CancellationToken::new()).await;
+            let _ = server.ensure(&server.closing).await;
         });
     }
 
     /// 建立一个新连接：spawn / HTTP 握手 + initialize + tools/list（分页），整体受 startupTimeoutSecs 限制。
     async fn connect(&self) -> Result<Conn, String> {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        self.state.lock().unwrap().status = Status::Connecting;
+        let _connecting = Connecting::begin(&self.state);
         let started = Instant::now();
         let timeout = Duration::from_secs(self.cfg.startup_timeout_secs);
         let handler = Handler { server: self.weak.clone(), generation };
         let (child, handshake) = match self.cfg.transport() {
             "stdio" => {
-                let (child, stdout, stdin) = self.spawn(generation)?;
-                (Some(child), tokio::time::timeout(timeout, async { handler.serve((stdout, stdin)).await.map_err(|e| e.to_string()) }).await)
+                let (child, stdout, stdin) = self.spawn(generation, timeout).await?;
+                (Some(child), tokio::time::timeout(timeout.saturating_sub(started.elapsed()), async { handler.serve((stdout, stdin)).await.map_err(|e| e.to_string()) }).await)
             }
             _ => {
                 let transport = self.http_transport()?;
@@ -495,7 +522,7 @@ impl Server {
         }
     }
 
-    fn spawn(&self, generation: u64) -> Result<(ChildHandle, tokio::process::ChildStdout, tokio::process::ChildStdin), String> {
+    async fn spawn(&self, generation: u64, timeout: Duration) -> Result<(ChildHandle, tokio::process::ChildStdout, tokio::process::ChildStdin), String> {
         let command = self.cfg.command.as_deref().unwrap_or_default();
         let mut cmd = tokio::process::Command::new(command);
         cmd.args(&self.cfg.args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
@@ -511,26 +538,24 @@ impl Server {
         }
         #[cfg(unix)]
         cmd.process_group(0);
-        let mut child = cmd.spawn().map_err(|e| format!("cannot spawn '{command}': {e}"))?;
+        // 子进程完成 chdir + exec 之后 spawn 才返回；路径所在的卷没有响应时会一起卡住。放弃等待后才启动的子进程由 kill_on_drop 结束
+        let path = self.cfg.cwd.clone().unwrap_or_else(|| command.into());
+        let spawned = blocking::run(&path, timeout, move |_| cmd.spawn()).await;
+        let mut child = spawned.map_err(std::io::Error::other).and_then(|r| r).map_err(|e| format!("cannot spawn '{command}': {e}"))?;
         let pid = child.id();
         let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
         let (Some(stdin), Some(stdout)) = (stdin, stdout) else { return Err("child stdio unavailable".into()) };
         let lines = Arc::new(Mutex::new(VecDeque::new()));
         if let Some(stderr) = stderr {
             let (lines, name) = (lines.clone(), self.name.clone());
-            tokio::spawn(async move {
-                use tokio::io::AsyncBufReadExt;
-                let mut reader = tokio::io::BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    let line: String = line.chars().take(STDERR_LINE_MAX).collect();
-                    tracing::debug!(server = %name, line = %line, "MCP server stderr");
-                    let mut buf = lines.lock().unwrap();
-                    if buf.len() >= STDERR_LINES {
-                        buf.pop_front();
-                    }
-                    buf.push_back(line);
+            tokio::spawn(stderr::read_lines(stderr, move |line| {
+                tracing::debug!(server = %name, line = %line, "MCP server stderr");
+                let mut buf = lines.lock().unwrap();
+                if buf.len() >= STDERR_LINES {
+                    buf.pop_front();
                 }
-            });
+                buf.push_back(line);
+            }));
         }
         let (exit_tx, exit_rx) = watch::channel(None);
         let (kill_tx, kill_rx) = oneshot::channel::<()>();
@@ -654,6 +679,8 @@ impl Server {
     }
 
     async fn shutdown(&self) {
+        // 后台重连占着 slot，最多要等满 startupTimeoutSecs
+        self.closing.cancel();
         let conn = self.slot.lock().await.take();
         if let Some(mut conn) = conn {
             {

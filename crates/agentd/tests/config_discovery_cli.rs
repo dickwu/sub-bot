@@ -296,6 +296,26 @@ async fn default_config_partial_readers_stay_lightweight() {
     }
 }
 
+/// Client and report commands print results for people and scripts: which configuration was selected is
+/// a debugging detail there. Commands that start sessions or list the configuration report it by default.
+#[tokio::test]
+async fn client_and_report_commands_log_the_selection_at_debug_level() {
+    let dir = TempDir::new();
+    let path = dir.0.join("xdg").join(CONFIG_NAME);
+    write_config(&path, json!({"dataDir":dir.0.join("data"), "pricing":{"source":"builtin"}}));
+    let socket = dir.0.join("missing.sock");
+    let socket = socket.to_str().unwrap();
+    for args in [&["usage", "--json"][..], &["pricing", "--json"], &["ask", "--socket", socket, "hi"], &["turns", "--socket", socket, SESSION, "--set", "4"]] {
+        let quiet = output(command(&dir.0).args(["--log-dir", "-"]).args(args)).await;
+        let stderr = String::from_utf8_lossy(&quiet.stderr);
+        assert!(!stderr.contains("configuration selected"), "{args:?}: {stderr}");
+        let debug = output(command(&dir.0).args(["--log-dir", "-", "--log-level", "debug"]).args(args)).await;
+        let stderr = String::from_utf8_lossy(&debug.stderr);
+        let line = stderr.lines().find(|l| l.contains("configuration selected")).unwrap_or_else(|| panic!("{args:?}: {stderr}"));
+        assert!(line.contains("DEBUG") && line.contains(&format!("config_path={path:?}")), "{args:?}: {line}");
+    }
+}
+
 #[tokio::test]
 async fn discovered_run_and_rpc_coexist_with_serve() {
     let dir = TempDir::new();

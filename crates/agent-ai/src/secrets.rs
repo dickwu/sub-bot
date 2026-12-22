@@ -25,6 +25,10 @@ impl Secret {
     pub fn expose(&self) -> &str {
         &self.0
     }
+    /// 去掉错误信息里回显的这个 key 和其它形似 key 的片段（兼容服务的 key 不一定是 `sk-` 开头）。
+    pub(crate) fn redact(&self, text: &str) -> String {
+        crate::openai::redact(&if self.0.is_empty() { text.to_string() } else { text.replace(&self.0, "[redacted]") })
+    }
 }
 
 impl fmt::Debug for Secret {
@@ -195,11 +199,6 @@ pub fn managed_key_dir() -> Option<PathBuf> {
 /// `<root>/<provider>-<account>.key`；provider/账号名不合法时返回 None（防路径穿越）。
 pub fn managed_key_path_in(root: &Path, provider: &str, account: &str) -> Option<PathBuf> {
     (provider_key(provider).is_some() && valid_account_name(account)).then(|| root.join(format!("{provider}-{account}.key")))
-}
-
-/// 受管 key 文件路径（见 [`managed_key_dir`]）。macOS 的受管存储是 Keychain，只有显式 `--file` 才写文件。
-pub fn managed_key_path(provider: &str, account: &str) -> Option<PathBuf> {
-    managed_key_path_in(&managed_key_dir()?, provider, account)
 }
 
 /// 受管存储（加载顺序的最后一级；`sub-bot keys set` 的默认写入位置）。

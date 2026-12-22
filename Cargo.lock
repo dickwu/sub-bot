@@ -6,7 +6,6 @@ version = 4
 name = "agent-ai"
 version = "0.14.4"
 dependencies = [
- "async-trait",
  "axum",
  "chrono",
  "directories",

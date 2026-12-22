@@ -1,8 +1,12 @@
 //! 核心编码工具（对应 pi `coding-agent/src/core/tools/{read,write,ls,bash}.ts`）。仅支持 macOS 和 Linux。
 //! 文件工具按词法检查相对路径，OS 仍可跟随符号链接；bash 只设置启动 cwd，不限制文件访问。
-use agent_core::{AgentTool, ExecutionMode, ToolResult, UpdateSink};
-use anyhow::{bail, Context, Result};
+use agent_core::{
+    blocking::{self, FS_TIMEOUT},
+    AgentTool, ExecutionMode, ToolResult, UpdateSink,
+};
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
+use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -79,6 +83,70 @@ fn arg_str<'a>(args: &'a Value, k: &str) -> Result<&'a str> {
     args.get(k).and_then(|v| v.as_str()).with_context(|| format!("missing string argument '{k}'"))
 }
 
+/// 在阻塞线程上执行工具的文件系统部分：受 `limit` 与会话中止约束，路径卡住时工具仍能返回。
+/// 放弃等待后线程可能还在运行；`op` 在有副作用的步骤之前应调用 [`ensure_wanted`]。
+pub(super) async fn on_blocking_thread<T: Send + 'static>(path: &Path, limit: Duration, cancel: &CancellationToken, op: impl FnOnce(&CancellationToken) -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => bail!("[aborted] an unfinished filesystem operation may still complete"),
+        result = blocking::run(path, limit, op) => result?,
+    }
+}
+
+/// 调用方已经放弃（超时 / 中止）时停止，避免把已报告为失败的修改写入磁盘。
+fn ensure_wanted(abandoned: &CancellationToken) -> Result<()> {
+    ensure!(!abandoned.is_cancelled(), "aborted");
+    Ok(())
+}
+
+/// 同 `std::fs::write`，但卡在 `open()` 里期间被放弃的写入不会再动文件：截断要等文件打开、并确认仍有人要这个结果之后。
+fn write_if_wanted(path: &Path, content: &[u8], abandoned: &CancellationToken) -> Result<()> {
+    ensure_wanted(abandoned)?;
+    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
+    ensure_wanted(abandoned)?;
+    // 与 O_TRUNC 一样，只截断普通文件（FIFO、终端等不支持）
+    if file.metadata()?.is_file() {
+        file.set_len(0)?;
+    }
+    file.write_all(content)?;
+    Ok(())
+}
+
+fn read_text(path: &Path) -> Result<String> {
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut bytes = Vec::new();
+    // 多读一个字节判断截断，也能应对 metadata 不准确或读取期间增长的文件。
+    file.take((MAX_READ_BYTES + 1) as u64).read_to_end(&mut bytes)?;
+    let truncated = size > MAX_READ_BYTES as u64 || bytes.len() > MAX_READ_BYTES;
+    bytes.truncate(MAX_READ_BYTES);
+    let mut text = truncate(String::from_utf8_lossy(&bytes).into_owned());
+    if truncated {
+        text.push_str(&format!("\n[truncated: read at most {MAX_READ_BYTES} bytes]"));
+    }
+    Ok(text)
+}
+
+fn list_dir(dir: &Path, abandoned: &CancellationToken) -> Result<String> {
+    let mut names = vec![];
+    let mut omitted = 0u64;
+    for entry in std::fs::read_dir(dir)? {
+        ensure_wanted(abandoned)?;
+        let entry = entry?;
+        if names.len() == MAX_LS_ENTRIES {
+            omitted += 1;
+            continue;
+        }
+        let suffix = if entry.file_type()?.is_dir() { "/" } else { "" };
+        names.push(format!("{}{suffix}", entry.file_name().to_string_lossy()));
+    }
+    names.sort();
+    if omitted > 0 {
+        names.push(format!("[truncated: {omitted} more entries]"));
+    }
+    Ok(names.join("\n"))
+}
+
 pub struct ReadTool {
     pub root: PathBuf,
 }
@@ -105,20 +173,10 @@ impl AgentTool for ReadTool {
     fn parameters(&self) -> Value {
         json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]})
     }
-    async fn execute(&self, _id: &str, args: Value, _c: CancellationToken, _u: UpdateSink) -> Result<ToolResult> {
+    async fn execute(&self, _id: &str, args: Value, cancel: CancellationToken, _u: UpdateSink) -> Result<ToolResult> {
         let path = resolve_in_root(&self.root, arg_str(&args, "path")?)?;
-        let file = tokio::fs::File::open(&path).await?;
-        let size = file.metadata().await?.len();
-        let mut bytes = Vec::new();
-        // 多读一个字节判断截断，也能应对 metadata 不准确或读取期间增长的文件。
-        file.take((MAX_READ_BYTES + 1) as u64).read_to_end(&mut bytes).await?;
-        let truncated = size > MAX_READ_BYTES as u64 || bytes.len() > MAX_READ_BYTES;
-        bytes.truncate(MAX_READ_BYTES);
-        let mut text = truncate(String::from_utf8_lossy(&bytes).into_owned());
-        if truncated {
-            text.push_str(&format!("\n[truncated: read at most {MAX_READ_BYTES} bytes]"));
-        }
-        Ok(ToolResult::text(text))
+        let target = path.clone();
+        Ok(ToolResult::text(on_blocking_thread(&path, FS_TIMEOUT, &cancel, move |_| read_text(&target)).await?))
     }
 }
 
@@ -137,14 +195,19 @@ impl AgentTool for WriteTool {
     fn execution_mode(&self) -> ExecutionMode {
         ExecutionMode::Sequential
     }
-    async fn execute(&self, _id: &str, args: Value, _c: CancellationToken, _u: UpdateSink) -> Result<ToolResult> {
+    async fn execute(&self, _id: &str, args: Value, cancel: CancellationToken, _u: UpdateSink) -> Result<ToolResult> {
         let path = resolve_in_root(&self.root, arg_str(&args, "path")?)?;
-        let content = arg_str(&args, "content")?;
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        tokio::fs::write(&path, content).await?;
-        Ok(ToolResult::text(format!("wrote {} bytes", content.len())))
+        let target = path.clone();
+        let written = on_blocking_thread(&path, FS_TIMEOUT, &cancel, move |abandoned| {
+            let content = arg_str(&args, "content")?;
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            write_if_wanted(&target, content.as_bytes(), abandoned)?;
+            Ok(content.len())
+        })
+        .await?;
+        Ok(ToolResult::text(format!("wrote {written} bytes")))
     }
 }
 
@@ -159,25 +222,11 @@ impl AgentTool for LsTool {
     fn parameters(&self) -> Value {
         json!({"type":"object","properties":{"path":{"type":"string","default":"."}}})
     }
-    async fn execute(&self, _id: &str, args: Value, _c: CancellationToken, _u: UpdateSink) -> Result<ToolResult> {
+    async fn execute(&self, _id: &str, args: Value, cancel: CancellationToken, _u: UpdateSink) -> Result<ToolResult> {
         let p = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
         let dir = resolve_in_root(&self.root, p)?;
-        let mut rd = tokio::fs::read_dir(&dir).await?;
-        let mut names = vec![];
-        let mut omitted = 0u64;
-        while let Some(e) = rd.next_entry().await? {
-            if names.len() == MAX_LS_ENTRIES {
-                omitted += 1;
-                continue;
-            }
-            let suffix = if e.file_type().await?.is_dir() { "/" } else { "" };
-            names.push(format!("{}{}", e.file_name().to_string_lossy(), suffix));
-        }
-        names.sort();
-        if omitted > 0 {
-            names.push(format!("[truncated: {omitted} more entries]"));
-        }
-        Ok(ToolResult::text(names.join("\n")))
+        let target = dir.clone();
+        Ok(ToolResult::text(on_blocking_thread(&dir, FS_TIMEOUT, &cancel, move |abandoned| list_dir(&target, abandoned)).await?))
     }
 }
 
@@ -204,8 +253,14 @@ impl AgentTool for BashTool {
         c.as_std_mut().process_group(0);
         // 不把 provider key / 服务 token 等密钥传给子进程
         self.env.apply(&mut c);
-        let mut child = c.spawn()?;
-        let group = ProcessGroup(child.id().context("missing child pid")?);
+        // spawn 要等子进程 chdir + exec 完成，工作目录卡住时会一起卡住。被放弃的结果在 drop 时清理整个进程组。
+        let (mut child, group) = on_blocking_thread(&self.root, FS_TIMEOUT, &cancel, move |abandoned| {
+            ensure_wanted(abandoned)?;
+            let child = c.spawn()?;
+            let group = ProcessGroup(child.id().context("missing child pid")?);
+            Ok((child, group))
+        })
+        .await?;
         let stdout = child.stdout.take().context("missing stdout")?;
         let stderr = child.stderr.take().context("missing stderr")?;
         let mut out = CapturedOutput::default();
@@ -272,22 +327,32 @@ impl AgentTool for EditTool {
     fn execution_mode(&self) -> ExecutionMode {
         ExecutionMode::Sequential
     }
-    async fn execute(&self, _id: &str, args: Value, _c: CancellationToken, _u: UpdateSink) -> Result<ToolResult> {
+    async fn execute(&self, _id: &str, args: Value, cancel: CancellationToken, _u: UpdateSink) -> Result<ToolResult> {
         let path = resolve_in_root(&self.root, arg_str(&args, "path")?)?;
-        let mut text = tokio::fs::read_to_string(&path).await?;
-        let edits = args.get("edits").and_then(|v| v.as_array()).context("missing 'edits' array")?;
-        for (i, e) in edits.iter().enumerate() {
-            let old = arg_str(e, "oldText")?;
-            let new = arg_str(e, "newText")?;
-            match text.matches(old).count() {
-                1 => text = text.replacen(old, new, 1),
-                0 => bail!("edit {i}: oldText not found"),
-                n => bail!("edit {i}: oldText matches {n} times; add more context to make it unique"),
-            }
-        }
-        tokio::fs::write(&path, &text).await?;
-        Ok(ToolResult::text(format!("applied {} edit(s) to {}", edits.len(), arg_str(&args, "path")?)))
+        let target = path.clone();
+        let summary = on_blocking_thread(&path, FS_TIMEOUT, &cancel, move |abandoned| {
+            let text = std::fs::read_to_string(&target)?;
+            let edits = args.get("edits").and_then(|v| v.as_array()).context("missing 'edits' array")?;
+            let edited = apply_edits(text, edits)?;
+            write_if_wanted(&target, edited.as_bytes(), abandoned)?;
+            Ok(format!("applied {} edit(s) to {}", edits.len(), arg_str(&args, "path")?))
+        })
+        .await?;
+        Ok(ToolResult::text(summary))
     }
+}
+
+fn apply_edits(mut text: String, edits: &[Value]) -> Result<String> {
+    for (i, e) in edits.iter().enumerate() {
+        let old = arg_str(e, "oldText")?;
+        let new = arg_str(e, "newText")?;
+        match text.matches(old).count() {
+            1 => text = text.replacen(old, new, 1),
+            0 => bail!("edit {i}: oldText not found"),
+            n => bail!("edit {i}: oldText matches {n} times; add more context to make it unique"),
+        }
+    }
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -335,18 +400,16 @@ mod tests {
         let pidfile = root.path().join("pid");
         let cancel_task = tokio::spawn(async move {
             if abort {
-                while !pidfile.exists() {
+                // 文件刚创建时还是空的：机器很忙时 shell 可能正好停在这里
+                while !std::fs::read_to_string(&pidfile).is_ok_and(|pid| pid.ends_with('\n')) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 stop.cancel();
             }
         });
-        let result =
-            tokio::time::timeout(Duration::from_secs(5), tool.execute("1", json!({"command": "sleep 30 & echo $! > pid; echo started; sleep 30", "timeoutSecs": 1}), cancel, Arc::new(|_| {})))
-                .await
-                .expect("bash did not return promptly")
-                .unwrap();
+        let args = json!({"command": "echo started; sleep 30 & echo $! > pid; sleep 30", "timeoutSecs": if abort { 30 } else { 1 }});
+        let result = tokio::time::timeout(Duration::from_secs(5), tool.execute("1", args, cancel, Arc::new(|_| {}))).await.expect("bash did not return promptly").unwrap();
         cancel_task.await.unwrap();
         assert!(result.is_error);
         let text = out_text(&result);

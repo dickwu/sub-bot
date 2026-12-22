@@ -150,7 +150,8 @@ impl Provider for FailoverProvider {
                 let mut stream = inner.take().unwrap_or_else(|| slot.provider.stream(req.clone(), cancel.clone()));
                 let mut content = false;
                 let mut switched = false;
-                while let Some(ev) = stream.next().await {
+                // 下游不再读取 ⇒ 结束，内层流（上游调用）随之丢弃
+                while let Some(ev) = tokio::select! { ev = stream.next() => ev, _ = tx.closed() => return } {
                     let ev = match ev {
                         AssistantEvent::Error { message } if message.stop_reason == StopReason::Error => {
                             let class = message.error_message.as_deref().and_then(failover_class);
@@ -314,6 +315,35 @@ mod tests {
             assert_eq!(*backup_calls.lock().unwrap(), 0, "{error}");
             assert!(!events.iter().any(|e| matches!(e, AssistantEvent::Retry { .. })));
         }
+    }
+
+    /// 一直不出事件的调用；流被丢弃时取消令牌。
+    struct Silent(CancellationToken);
+
+    impl Provider for Silent {
+        fn id(&self) -> &str {
+            "openai"
+        }
+        fn stream(&self, _: Request, _: CancellationToken) -> EventStream {
+            let dropped = self.0.clone().drop_guard();
+            Box::pin(futures::stream::once(async move {
+                let _dropped = dropped;
+                std::future::pending().await
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_the_stream_drops_the_call_to_the_account() {
+        let dropped = CancellationToken::new();
+        let main = AccountSlot { key: AccountKey::new("openai", "work"), provider: Arc::new(Silent(dropped.clone())) };
+        let (backup, _) = slot("backup", Ok("ok"), false);
+        let p = FailoverProvider::new(vec![main, backup], Default::default(), Duration::from_secs(60));
+        let mut stream = p.stream(req(), CancellationToken::new());
+        assert!(tokio::time::timeout(Duration::from_millis(50), stream.next()).await.is_err(), "the account answers nothing");
+        assert!(!dropped.is_cancelled());
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(2), dropped.cancelled()).await.expect("nobody reads the stream any more, but the call keeps running");
     }
 
     #[tokio::test]

@@ -1,5 +1,34 @@
 # Changelog
 
+## [Unreleased]
+
+Fixed
+
+- A path that never answers (macOS privacy prompt, unplugged or unreachable volume) no longer freezes `serve`. Filesystem work runs off the async workers with a 30-second limit (`grep` / `find`: 300 seconds). Only requests that need that path fail, with HTTP 503. A run can be aborted while a file tool is stuck, and a `write` or `edit` that was given up while opening its file does not change it later.
+- A run waits at most 30 seconds for a hung session file, then goes on. Its messages stay in memory and are written in order once the file responds again. While the task journal hangs, new async tasks are rejected with HTTP 503.
+- A failed write to a session file (disk full, permissions) left a gap in the history, or half a line that made the whole file unreadable. The half line is now removed, and the messages are kept and written in order later. `serve` retries as long as the session stays in memory and once more on `DELETE` and at shutdown, and logs a WARN with the number of messages that are lost.
+- An async `/v1/chat` whose task cannot be journaled answers HTTP 500 and reports `store_write_failed`, instead of 404 `session not found`.
+- API keys that do not start with `sk-` are removed from errors in which an OpenAI-compatible server echoes them. They could reach responses, events and logs, also through a failed model list.
+- The process exits even if a system call is stuck. Writes that are still blocked 3 seconds after shutdown are lost.
+- Resuming one session concurrently could interleave writes in its JSONL file, and a purge during a resume could bring the session back.
+- Long silent reasoning no longer loses its connection to one dropped keepalive probe: on Linux the HTTP library's default 30-second `TCP_USER_TIMEOUT` cut the stream. All outbound clients now probe after 15 seconds and give up after 90 seconds without an answer.
+- OpenAI faults reported inside a stream (`server_error`, `server_is_overloaded`, `rate_limit_exceeded`, `slow_down`) are retried like the same HTTP errors. A stalled error body delays a retry by at most 10 seconds instead of the stream idle timeout. An LLM call stops as soon as nothing reads its events, also with several accounts. Chat Completions streams may leave out the space after `data:`.
+- `/v1/chat` with `stream: true` sends a keep-alive comment every 15 seconds. `/v1/sessions/{id}/events` ends when the session is deleted, evicted or the server stops, instead of keeping the session in memory and delaying shutdown.
+- A synchronous `/v1/chat` keeps its time limit after the client disconnects, unless other requests still need the run.
+- A task submitted while the session's previous run was settling could return the previous answer and miss its approval webhook.
+- MCP: aborting a call during a reconnect left the server in `connecting`, and new sessions did not get its tools; a non-UTF-8 byte on a server's stderr closed the pipe and could kill the server; shutdown no longer waits for a reconnect in progress.
+- `turns`, `ask --session --max-turns` and the final `session_state` request of `ask --json` no longer wait forever for a daemon that does not respond.
+- `run --json` includes `cacheWrite5m`, `cacheWrite1h`, `cacheWrite30m` and `cacheWrite12h` in `totalUsage`.
+- Deleting a running session (without `purge`) answers after the aborted run has written its last messages, at the latest after 2 seconds. A client that used the session again right away could end up with two results for one tool call in the session file.
+- Deleting a session right after its run no longer leaks its issue subscription.
+- Deleting a session or stopping the server during a manual compaction no longer runs the messages queued in the meantime.
+
+Changed
+
+- `configuration selected` is logged at DEBUG for `ask`, `turns`, `usage` and `pricing`; other commands still log it at INFO.
+- LLM retry logs carry the redacted underlying error as `cause`.
+- Less work per model call: the context is copied once instead of three times, and the OpenAI request is no longer copied for every retry. Webhook deliveries reuse connections, an idle daemon no longer wakes up every 25 ms, and listing sessions no longer copies every conversation.
+
 ## [0.14.4] - 2026-12-21
 
 - Added Claude Opus 5.6 and Sonnet 5.6 (`claude-opus-5-6`, `claude-sonnet-5-6`): adaptive-thinking efforts `low, medium, high, xhigh, max`; default effort `medium` for Opus 5.6 (like Opus 5.5) and `high` for Sonnet 5.6 (like Sonnet 5.5). The built-in Claude context window stays the conservative 200k used for all Claude models.

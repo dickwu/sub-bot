@@ -121,6 +121,17 @@ async fn mcp_list_shows_namespaced_paginated_sanitized_tools_and_failures() {
     assert!(ok && stdout.contains("fake") && stdout.contains("fakesrv 1.2.3") && stdout.contains("mcp__fake__echo"), "{stdout}");
 }
 
+/// 服务器日志里的非 UTF-8 字节不能让 stderr 停止读取：管道一关，服务器下一次写日志就会失败（EPIPE）。
+#[tokio::test]
+async fn a_server_can_log_invalid_utf8() {
+    let dir = TempDir::new("bytes");
+    let script = format!("printf 'caf\\351\\n' >&2; sleep 0.3; exec '{FAKE}'");
+    let config = write_config(&dir.0, json!({}), json!({"mcpServers": {"fake": {"command": "/bin/sh", "args": ["-c", script]}}}));
+    let (ok, stdout, stderr) = run(&config, &dir.0, r#"/tool mcp__fake__echo {"text":"still here"}"#).await;
+    assert!(ok, "{stderr}");
+    assert_eq!(stdout.trim(), "tool mcp__fake__echo returned: still here", "{stderr}");
+}
+
 #[tokio::test]
 async fn run_calls_mcp_tools_and_respects_profile_narrowing() {
     let dir = TempDir::new("run");

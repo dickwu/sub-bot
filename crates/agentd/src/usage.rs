@@ -18,6 +18,7 @@ mod tests;
 
 use crate::accounts::AccountKey;
 use agent_ai::{AssistantEvent, EventStream, ModelInfo, Provider, Request, StopReason, Usage};
+use agent_core::blocking::{run_in_place, FS_TIMEOUT};
 use chrono::NaiveDate;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
+    time::Duration,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -203,11 +205,13 @@ pub struct Journal {
     prepared: AtomicBool,
     /// 上一次写入失败：只在第一次失败时 warn，恢复时 info，避免磁盘满时刷屏
     failing: AtomicBool,
+    /// [`Self::record`] 单次写入的时限
+    limit: Duration,
 }
 
 impl Journal {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir, write_lock: Mutex::new(()), prepared: AtomicBool::new(false), failing: AtomicBool::new(false) }
+        Self { dir, write_lock: Mutex::new(()), prepared: AtomicBool::new(false), failing: AtomicBool::new(false), limit: FS_TIMEOUT }
     }
 
     /// `<dataDir>/usage`
@@ -220,6 +224,10 @@ impl Journal {
         &self.dir
     }
 
+    fn file(&self, day: &str) -> PathBuf {
+        self.dir.join(format!("{day}.jsonl"))
+    }
+
     /// 追加一条记录：完整一行 + 换行，O_APPEND，持有 flock 期间写入并 `sync_data`。
     pub fn append(&self, record: &UsageRecord) -> anyhow::Result<()> {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -230,7 +238,7 @@ impl Journal {
             self.prepared.store(true, Ordering::Relaxed);
         }
         anyhow::ensure!(valid_day(&record.day), "invalid usage record day '{}'", record.day);
-        let path = self.dir.join(format!("{}.jsonl", record.day));
+        let path = self.file(&record.day);
         let mut line = serde_json::to_vec(record)?;
         line.push(b'\n');
         let mut file = private_file(&path)?;
@@ -245,9 +253,10 @@ impl Journal {
         Ok(())
     }
 
-    /// 追加并记录日志；写入失败不影响 LLM 调用本身。
-    pub fn record(&self, record: &UsageRecord) {
-        match self.append(record) {
+    /// 追加并记录日志；写入失败或超时不影响 LLM 调用本身。每次模型调用一次，等待 flock / fsync 时让出 async worker。
+    pub fn record(self: &Arc<Self>, record: &UsageRecord) {
+        let (journal, entry) = (self.clone(), record.clone());
+        match run_in_place(&self.file(&record.day), self.limit, move |_| journal.append(&entry)).unwrap_or_else(|e| Err(e.into())) {
             Ok(()) => {
                 if self.failing.swap(false, Ordering::Relaxed) {
                     tracing::info!(dir = %self.dir.display(), "usage journal writable again");

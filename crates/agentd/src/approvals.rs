@@ -1,9 +1,10 @@
 //! 工具调用审批的服务侧接入：按 profile / 会话策略构造 [`ApprovalGate`]，HTTP 端点
 //! `GET /v1/sessions/{id}/approvals`、`POST /v1/sessions/{id}/approvals/{callId}`，RPC `approve` 的共用逻辑，
-//! 以及异步任务的 `task.approval_required` webhook 转发。
+//! 以及 `task.approval_required` webhook 的内容。
 use crate::{
     config::Client,
-    hub::{Hub, SessionHandle, WebhookQueue},
+    http::error,
+    hub::{Hub, SessionHandle},
 };
 use agent_core::{AgentEvent, ApprovalGate, PendingApproval, ResolveError};
 use agent_tools::{ApprovalStack, ToolApproval};
@@ -61,10 +62,6 @@ impl SessionHandle {
     }
 }
 
-fn error(status: StatusCode, message: impl std::fmt::Display) -> Response {
-    (status, Json(json!({"error": message.to_string()}))).into_response()
-}
-
 pub async fn list(State(hub): State<Arc<Hub>>, Extension(c): Extension<Arc<Client>>, Path(id): Path<String>) -> Response {
     match hub.get(&c, &id) {
         Some(h) => Json(json!({"approvals": h.pending_approvals()})).into_response(),
@@ -107,26 +104,6 @@ pub fn payload(task_id: Option<&str>, session_id: &str, event: &AgentEvent) -> O
         v["taskId"] = json!(id);
     }
     Some(v)
-}
-
-/// 异步任务：把 approval_required 投递给订阅了 `task.approval_required` 的 webhook，直到会话 settled。
-pub fn forward_to_webhooks(task_id: String, session: Arc<SessionHandle>, mut rx: tokio::sync::broadcast::Receiver<AgentEvent>, queues: Vec<WebhookQueue>) {
-    tokio::spawn(async move {
-        loop {
-            match rx.recv().await {
-                Ok(AgentEvent::AgentSettled { .. }) => break,
-                Ok(event) => {
-                    if let Some(data) = payload(Some(&task_id), &session.id, &event) {
-                        for queue in &queues {
-                            let _ = queue.send((WEBHOOK_EVENT, data.clone()));
-                        }
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => session.report_lag(n),
-                Err(_) => break,
-            }
-        }
-    });
 }
 
 /// 交互式审批是否可用（CLI `ask` / `run`）：stderr 是终端且能打开 `/dev/tty`（stdin 被管道占用时也从 /dev/tty 读答复）。

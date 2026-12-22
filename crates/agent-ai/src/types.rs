@@ -76,6 +76,28 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+/// 累计多次调用的用量。
+impl std::ops::AddAssign<&Usage> for Usage {
+    fn add_assign(&mut self, other: &Usage) {
+        // 解构：以后新增的字段如果忘了累计，这里无法编译
+        let Usage { input, output, cache_read, cache_write, cache_write_5m, cache_write_1h, cache_write_30m, cache_write_12h, total_tokens, reasoning } = other;
+        for (total, n) in [
+            (&mut self.input, input),
+            (&mut self.output, output),
+            (&mut self.cache_read, cache_read),
+            (&mut self.cache_write, cache_write),
+            (&mut self.cache_write_5m, cache_write_5m),
+            (&mut self.cache_write_1h, cache_write_1h),
+            (&mut self.cache_write_30m, cache_write_30m),
+            (&mut self.cache_write_12h, cache_write_12h),
+            (&mut self.total_tokens, total_tokens),
+            (&mut self.reasoning, reasoning),
+        ] {
+            *total = total.saturating_add(*n);
+        }
+    }
+}
+
 impl Usage {
     /// 所有计数都为 0：provider 没有报告用量（失败/中断的调用默认如此）。用量统计据此跳过，不记录虚构的 0。
     pub fn is_empty(&self) -> bool {

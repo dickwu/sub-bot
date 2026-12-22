@@ -4,18 +4,24 @@
 //! - [`Hub::get_or_load`] / [`Hub::load_persisted`]：内存里没有、但在同一 client 会话目录里的会话按需恢复。
 //! - [`Hub::list_sessions`] / [`Hub::delete_session`]：列出（内存 + 磁盘去重）与删除（可选 purge JSONL）。
 //! - [`SessionHandle::compact`]：手动压缩（运行中 ⇒ [`CompactError::Busy`]）。
+//! - `writer`：会话文件的限时写入。
+mod writer;
+
+use self::writer::{session_key, SessionWriter};
 use crate::compaction::{CompactionSettings, Outcome, SummaryCall, SummaryError};
 use crate::config::Client;
 use crate::hub::{unix_ms, Hub, Restore, SessionDynamic, SessionHandle, SessionRequest, TooManySessions};
 use crate::issues::{IssueEvent, Severity};
 use crate::routing::Routing;
+use crate::workdir::requested_path;
 use agent_ai::{Content, Message, Usage};
+use agent_core::blocking::{self, BlockingError};
 use agent_core::{AgentEvent, AgentTool, ContextHooks, Emit};
 use agent_session::{compaction as cp, compaction::CutPoint, Session, SessionMeta};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -26,6 +32,8 @@ use tokio_util::sync::CancellationToken;
 
 /// 自动压缩失败后，这段时间内不再自动尝试（避免每次模型调用都重复一次失败的摘要调用）。
 const AUTO_RETRY_AFTER_FAILURE: Duration = Duration::from_secs(60);
+/// 删除运行中的会话时，最多等这么久让被中止的 run 写完最后的消息。正常只要几毫秒；会话文件卡住时不必一直等。
+const SETTLE_LIMIT: Duration = Duration::from_secs(2);
 const TITLE_CHARS: usize = 80;
 /// `GET /v1/sessions` 默认条数
 pub const DEFAULT_LIST_LIMIT: usize = 50;
@@ -85,6 +93,8 @@ pub(crate) struct CompactionRun<'a> {
 
 pub(crate) struct HooksInit {
     pub store: Option<Session>,
+    /// 单次写会话文件的时限（[`Hub::fs_timeout`]）
+    pub fs_timeout: Duration,
     pub dynamic: Arc<SessionDynamic>,
     pub settings: CompactionSettings,
     pub context_window: Option<u64>,
@@ -97,7 +107,7 @@ pub(crate) struct HooksInit {
 }
 
 pub(crate) struct SessionHooks {
-    store: Mutex<Option<Session>>,
+    writer: SessionWriter,
     dynamic: Arc<SessionDynamic>,
     pub(crate) settings: CompactionSettings,
     context_window: Option<u64>,
@@ -137,15 +147,6 @@ pub(crate) fn title_of(message: &Message) -> Option<String> {
     })
 }
 
-fn add_usage(total: &mut Usage, u: &Usage) {
-    total.input += u.input;
-    total.output += u.output;
-    total.cache_read += u.cache_read;
-    total.cache_write += u.cache_write;
-    total.reasoning += u.reasoning;
-    total.total_tokens += u.total_tokens;
-}
-
 fn compaction_event(reason: &str, phase: &str, tokens_before: u64) -> AgentEvent {
     AgentEvent::Compaction {
         reason: reason.into(),
@@ -163,7 +164,7 @@ fn compaction_event(reason: &str, phase: &str, tokens_before: u64) -> AgentEvent
 impl SessionHooks {
     pub(crate) fn new(i: HooksInit) -> Self {
         Self {
-            store: Mutex::new(i.store),
+            writer: SessionWriter::new(i.store, i.fs_timeout),
             dynamic: i.dynamic,
             settings: i.settings,
             context_window: i.context_window,
@@ -181,7 +182,7 @@ impl SessionHooks {
 
     /// JSONL 文件路径（未持久化 ⇒ None）
     pub fn path(&self) -> Option<PathBuf> {
-        self.store.lock().unwrap().as_ref().map(|s| s.path.clone())
+        self.writer.path()
     }
 
     pub fn created_at(&self) -> u64 {
@@ -201,9 +202,44 @@ impl SessionHooks {
         self.compaction_usage.lock().unwrap().clone()
     }
 
-    /// 停止持久化（purge 之前），返回文件路径；之后的消息不会再写盘（也不会重新创建文件）。
+    /// 停止持久化（purge 之前），返回文件路径；之后的消息不会再写盘（也不会重新创建文件）。会等待正在进行的写入。
     pub fn detach(&self) -> Option<PathBuf> {
-        self.store.lock().unwrap().take().map(|s| s.path)
+        self.writer.close()
+    }
+
+    /// 有消息还没写入文件，只在内存里。
+    pub(crate) fn has_unsaved(&self) -> bool {
+        self.writer.unsaved() > 0
+    }
+
+    /// 会话离开内存会丢掉还没写入的消息，而文件还有希望恢复。
+    pub(crate) fn awaits_file(&self) -> bool {
+        self.writer.awaits_file()
+    }
+
+    /// 补写只在内存里的消息：文件恢复之后不一定还有新消息来触发。仍然写不了时不重复上报。
+    pub(crate) async fn save_queued(&self) {
+        match self.writer.save_queued().await {
+            Ok(false) => {}
+            Ok(true) => {
+                tracing::info!(session_id = %self.dynamic.session_id, "queued session messages saved");
+                self.sync_meta();
+            }
+            Err(e) => tracing::debug!(session_id = %self.dynamic.session_id, error = %e, "session messages are still not saved"),
+        }
+    }
+
+    /// 会话离开内存时还没写入的消息就丢了，除非正卡住的那次写入之后成功。
+    pub(crate) fn warn_unsaved(&self) {
+        let unsaved = self.writer.unsaved();
+        if unsaved > 0 {
+            tracing::warn!(session_id = %self.dynamic.session_id, unsaved, "session left memory before all messages were saved to its file");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stall_writes(&self) -> std::sync::mpsc::Sender<()> {
+        self.writer.stall()
     }
 
     fn report(&self, severity: Severity, kind: &str, message: &str, details: Value) {
@@ -227,16 +263,10 @@ impl SessionHooks {
             title: self.title(),
             ..Default::default()
         };
-        let mut store = self.store.lock().unwrap();
-        if let Some(s) = store.as_mut() {
-            match s.update_meta(&patch) {
-                Ok(true) => tracing::debug!(session_id = %d.session_id, "session metadata persisted"),
-                Ok(false) => {}
-                Err(e) => {
-                    drop(store);
-                    self.persist_failed("metadata", &e);
-                }
-            }
+        match self.writer.update(move |s| s.update_meta(&patch)) {
+            Ok(Some(true)) => tracing::debug!(session_id = %d.session_id, "session metadata persisted"),
+            Ok(_) => {}
+            Err(e) => self.persist_failed("metadata", &e),
         }
     }
 
@@ -251,22 +281,26 @@ impl SessionHooks {
 
     /// 把压缩写入 JSONL：first_kept_entry_id 取保留部分第一条消息的 entry id。文件与内存上下文不一致时不写（warn）。
     fn persist_compaction(&self, context: &[Message], outcome: &Outcome, tokens_before: u64) -> Option<String> {
-        let mut guard = self.store.lock().unwrap();
-        let store = guard.as_mut()?;
-        let ids = store.active_context();
-        let in_sync = ids.len() == context.len() && ids.last().map(|(_, m)| m) == context.last();
-        let first_kept = ids.get(outcome.cut.cut).and_then(|(id, _)| id.clone()).filter(|_| in_sync);
-        let Some(first_kept) = first_kept else {
-            drop(guard);
-            tracing::warn!(issue = "typed", session_id = %self.dynamic.session_id, persisted = ids.len(), in_memory = context.len(), "session file is out of sync with the in-memory context; compaction applied in memory only");
-            self.report(Severity::Warn, "session_persist_failed", "Compaction could not be persisted (session file out of sync)", json!({"what": "compaction"}));
-            return None;
-        };
-        match store.append_compaction(outcome.summary.clone(), first_kept.clone(), Some(tokens_before), Some(outcome.tokens_after)) {
-            Ok(_) => Some(first_kept),
+        self.path()?;
+        let (messages, last, cut) = (context.len(), context.last().cloned(), outcome.cut.cut);
+        let (summary, tokens_after) = (outcome.summary.clone(), outcome.tokens_after);
+        let written = self.writer.update(move |store| {
+            let ids = store.active_context();
+            let in_sync = ids.len() == messages && ids.last().map(|(_, m)| m) == last.as_ref();
+            let Some(first_kept) = ids.get(cut).and_then(|(id, _)| id.clone()).filter(|_| in_sync) else { return Ok(Err(ids.len())) };
+            store.append_compaction(summary, first_kept.clone(), Some(tokens_before), Some(tokens_after))?;
+            Ok(Ok(first_kept))
+        });
+        match written {
+            Ok(None) => None,
+            Ok(Some(Ok(first_kept))) => Some(first_kept),
             Err(e) => {
-                drop(guard);
                 self.persist_failed("compaction", &e);
+                None
+            }
+            Ok(Some(Err(persisted))) => {
+                tracing::warn!(issue = "typed", session_id = %self.dynamic.session_id, persisted, in_memory = context.len(), "session file is out of sync with the in-memory context; compaction applied in memory only");
+                self.report(Severity::Warn, "session_persist_failed", "Compaction could not be persisted (session file out of sync)", json!({"what": "compaction"}));
                 None
             }
         }
@@ -298,7 +332,7 @@ impl SessionHooks {
             Ok(outcome) => {
                 let first_kept_entry_id = self.persist_compaction(context, &outcome, tokens_before);
                 *self.usage_floor.lock().unwrap() = outcome.context.len();
-                add_usage(&mut self.compaction_usage.lock().unwrap(), &outcome.usage);
+                *self.compaction_usage.lock().unwrap() += &outcome.usage;
                 self.updated_at.store(unix_ms(), Ordering::Relaxed);
                 let summary_chars = outcome.summary.chars().count();
                 tracing::info!(session_id = %session_id, reason, tokens_before, tokens_after = outcome.tokens_after, summary_chars, duration_ms, input_tokens = outcome.usage.input, output_tokens = outcome.usage.output, first_kept_entry_id = first_kept_entry_id.as_deref().unwrap_or("-"), "context compacted");
@@ -318,7 +352,7 @@ impl SessionHooks {
             }
             Err(e) => {
                 if let Some(u) = &e.usage {
-                    add_usage(&mut self.compaction_usage.lock().unwrap(), u);
+                    *self.compaction_usage.lock().unwrap() += u;
                 }
                 if cancel.is_cancelled() {
                     tracing::info!(session_id = %session_id, reason, duration_ms, "compaction aborted");
@@ -356,38 +390,33 @@ impl ContextHooks for SessionHooks {
                 new_title = true;
             }
         }
-        let mut store = self.store.lock().unwrap();
-        if let Some(s) = store.as_mut() {
-            if let Err(e) = s.append_message(message.clone()) {
-                drop(store);
-                self.persist_failed("message", &e);
-                return;
-            }
+        if let Err(e) = self.writer.append(message) {
+            self.persist_failed("message", &e);
+            return;
         }
-        drop(store);
         if new_title || matches!(message, Message::Assistant(_)) {
             self.sync_meta();
         }
     }
 
-    fn before_call(&self, context: Vec<Message>, emit: Emit, cancel: CancellationToken) -> futures::future::BoxFuture<'_, Option<Vec<Message>>> {
+    fn before_call<'a>(&'a self, context: &'a [Message], emit: Emit, cancel: CancellationToken) -> futures::future::BoxFuture<'a, Option<Vec<Message>>> {
         Box::pin(async move {
             if !self.settings.enabled || self.auto_failed_at.lock().unwrap().is_some_and(|t| t.elapsed() < AUTO_RETRY_AFTER_FAILURE) {
                 return None;
             }
             let window = self.window();
             let threshold = self.settings.threshold(window);
-            let estimate = self.estimate(&context);
+            let estimate = self.estimate(context);
             if estimate.tokens <= threshold {
                 tracing::debug!(session_id = %self.dynamic.session_id, tokens = estimate.tokens, from_usage = estimate.from_usage, threshold, window, "context below compaction threshold");
                 return None;
             }
-            let Some(cut) = cp::find_cut_point(&context, self.settings.keep_recent_tokens) else {
+            let Some(cut) = cp::find_cut_point(context, self.settings.keep_recent_tokens) else {
                 tracing::debug!(session_id = %self.dynamic.session_id, tokens = estimate.tokens, threshold, "context above compaction threshold but nothing can be compacted");
                 return None;
             };
             tracing::info!(session_id = %self.dynamic.session_id, tokens = estimate.tokens, from_usage = estimate.from_usage, threshold, window, "auto compaction triggered");
-            let run = CompactionRun { reason: "auto", context: &context, cut, tokens_before: estimate.tokens, instructions: None };
+            let run = CompactionRun { reason: "auto", context, cut, tokens_before: estimate.tokens, instructions: None };
             match self.run_compaction(run, &emit, cancel).await {
                 Ok((compacted, _)) => {
                     *self.auto_failed_at.lock().unwrap() = None;
@@ -406,7 +435,7 @@ impl SessionHandle {
     /// 手动压缩（`POST /v1/sessions/{id}/compact`、RPC `compact`）。运行中 ⇒ Busy；无可压缩内容 ⇒ `compacted: false`。
     /// 期间会话视为运行中：新消息排队，结束后按顺序重新提交；abort 取消摘要调用。
     pub async fn compact(self: &Arc<Self>, instructions: Option<String>) -> Result<CompactionReport, CompactError> {
-        let guard = self.agent.try_exclusive().ok_or(CompactError::Busy)?;
+        let guard = self.pause().ok_or(CompactError::Busy)?;
         let this = self.clone();
         // 独立任务：HTTP 客户端断开不会中途丢下独占状态
         let task = tokio::spawn(tracing::Instrument::in_current_span(async move {
@@ -432,9 +461,7 @@ impl SessionHandle {
                 }
             };
             *this.last_activity.lock().unwrap() = Instant::now();
-            for (message, mode) in guard.release() {
-                this.submit_message(message, Some(mode));
-            }
+            this.resume(guard);
             result
         }));
         task.await.unwrap_or_else(|_| Err(CompactError::Failed("internal error".into())))
@@ -477,22 +504,53 @@ impl Hub {
         self.session_dir.as_ref().map(|d| d.join(client))
     }
 
+    /// 在阻塞线程上执行会访问文件系统的操作，最多等待 [`Hub::fs_timeout`]。`path` 是最可能卡住的位置。
+    pub(crate) async fn offload<T: Send + 'static>(self: &Arc<Self>, path: &Path, op: impl FnOnce(&Hub) -> T + Send + 'static) -> Result<T, BlockingError> {
+        let hub = self.clone();
+        blocking::run(path, self.fs_timeout, move |_| op(&hub)).await
+    }
+
+    /// 同 [`Hub::create_session`]，供 async 调用方使用（`ephemeral`：`/v1/chat` 自动创建的会话）：路径卡住时返回 [`BlockingError`]（HTTP 503）。
+    pub(crate) async fn create_session_async(self: &Arc<Self>, client: &Client, req: SessionRequest, ephemeral: bool) -> anyhow::Result<Arc<SessionHandle>> {
+        // 未知 profile 由 prepare_session 报错，不会访问任何路径
+        let profile = req.profile.as_ref().or(client.profiles.first()).and_then(|name| self.config.profiles.get(name));
+        // 不直接用目录本身作 key（bash 和 ls 用它）：创建还要读上下文文件，卡在其中一个文件上不等于整个目录卡住
+        let path = profile.map(|p| requested_path(p, req.cwd.as_deref())).unwrap_or_default().join("*");
+        let owner = client.clone();
+        let prepared = self.offload(&path, move |hub| hub.prepare_session(&owner, req, ephemeral, None)).await??;
+        self.register_session(client, prepared)
+    }
+
+    /// 同 [`Hub::check_session_cwd`]，供 async 调用方使用。
+    pub(crate) async fn check_session_cwd_async(self: &Arc<Self>, h: &Arc<SessionHandle>, requested: Option<&Path>) -> anyhow::Result<()> {
+        let Some(requested) = requested else { return Ok(()) };
+        let path = requested_path(&self.config.profiles[&h.profile], Some(requested));
+        let (h, requested) = (h.clone(), requested.to_owned());
+        self.offload(&path, move |hub| hub.check_session_cwd(&h, Some(&requested))).await?
+    }
+
     /// 内存里的会话；没有时从该 client 的会话目录恢复。`Ok(None)`：未知 id、非法 id、或属于其它 client（一律 404）。
+    /// 同一会话的恢复与删除逐个执行：并发恢复会各自修复一遍文件，与删除交错则会让已删除的会话复活。
     pub async fn get_or_load(self: &Arc<Self>, client: &Client, id: &str) -> anyhow::Result<Option<Arc<SessionHandle>>> {
         if let Some(h) = self.get(client, id) {
             return Ok(Some(h));
         }
         // 关机中不再加载（与内存会话已清空时一样返回 404）
-        if self.session_dir.is_none() || self.is_shutting_down() || !agent_session::valid_id(id) || self.sessions.lock().unwrap().contains_key(id) {
+        if self.is_shutting_down() || !agent_session::valid_id(id) || self.sessions.lock().unwrap().contains_key(id) {
             return Ok(None);
         }
+        let Some(dir) = self.client_session_dir(&client.name) else { return Ok(None) };
         let (hub, client, id) = (self.clone(), client.clone(), id.to_string());
-        let span = tracing::Span::current();
-        tokio::task::spawn_blocking(move || span.in_scope(|| hub.load_persisted(&client, &id))).await.map_err(|_| anyhow::anyhow!("session load task failed"))?
+        blocking::run_exclusive(&session_key(&dir, &id), self.fs_timeout, move |abandoned| hub.restore(&client, &id, abandoned)).await?
     }
 
-    /// 同步恢复（`run --resume` / `rpc --resume` 与 [`Self::get_or_load`]）。
+    /// 同步恢复（`run --resume` / `rpc --resume`）。
     pub fn load_persisted(&self, client: &Client, id: &str) -> anyhow::Result<Option<Arc<SessionHandle>>> {
+        self.restore(client, id, &CancellationToken::new())
+    }
+
+    /// `abandoned` 被取消：调用方已经放弃等待，不再登记会话。
+    fn restore(&self, client: &Client, id: &str, abandoned: &CancellationToken) -> anyhow::Result<Option<Arc<SessionHandle>>> {
         if let Some(h) = self.get(client, id) {
             return Ok(Some(h));
         }
@@ -543,13 +601,13 @@ impl Hub {
             tracing::warn!(issue = "typed", session_id = %id, caller_tools = ?names, "caller tools are not restored (callback URLs and tokens are not persisted)");
         }
         let messages = history.len();
-        let h = self.create_inner(client, req, meta.ephemeral.unwrap_or(false), Some(Restore { store, history, routing, prompted, compacted, created_at })).map_err(|e| {
-            if e.is::<TooManySessions>() {
-                e
-            } else {
-                ResumeFailed(e.to_string()).into()
-            }
-        })?;
+        let restore = Restore { store, history, routing, prompted, compacted, created_at };
+        let prepared = self.prepare_session(client, req, meta.ephemeral.unwrap_or(false), Some(restore));
+        let registered = prepared.and_then(|prepared| {
+            anyhow::ensure!(!abandoned.is_cancelled(), "nobody is waiting for this session any more");
+            self.register_session(client, prepared)
+        });
+        let h = registered.map_err(|e| if e.is::<TooManySessions>() { e } else { ResumeFailed(e.to_string()).into() })?;
         if !repaired.is_empty() {
             tracing::warn!(issue = "typed", session_id = %id, tool_call_ids = ?repaired, "interrupted tool calls repaired with synthetic error results");
             h.report_issue(Severity::Warn, "tool_interrupted", "session", "Tool calls interrupted by a restart were closed with error results", json!({"toolCalls": repaired.len()}));
@@ -560,12 +618,14 @@ impl Hub {
 
     /// 调用方的会话：内存 + 磁盘（按 id 去重，内存优先），按 updatedAt 倒序，最多 `limit` 条。
     /// 排序键就是返回的 `updatedAt`：内存会话取一次快照，磁盘会话取 max(最后条目时间戳, 文件 mtime)。
-    pub async fn list_sessions(&self, client: &Client, limit: usize) -> Vec<Value> {
+    /// 会话目录没有响应时返回错误，而不是静默漏掉磁盘上的会话。
+    pub async fn list_sessions(&self, client: &Client, limit: usize) -> Result<Vec<Value>, BlockingError> {
         let memory: Vec<Arc<SessionHandle>> = self.sessions.lock().unwrap().values().filter(|h| h.owner == client.name).cloned().collect();
         let mut rows: Vec<(u64, Result<Arc<SessionHandle>, agent_session::SessionFile>)> = memory.iter().map(|h| (h.hooks.updated_at(), Ok(h.clone()))).collect();
-        if let Some(dir) = self.client_session_dir(&client.name) {
+        let dir = self.client_session_dir(&client.name);
+        if let Some(dir) = dir.clone() {
             let loaded: HashSet<String> = memory.iter().map(|h| h.id.clone()).collect();
-            let files = tokio::task::spawn_blocking(move || {
+            let files = blocking::run(&dir.clone(), self.fs_timeout, move |_| {
                 agent_session::list_files(&dir)
                     .into_iter()
                     .filter(|f| !loaded.contains(&f.id))
@@ -577,49 +637,69 @@ impl Hub {
                     })
                     .collect::<Vec<_>>()
             })
-            .await
-            .unwrap_or_default();
+            .await?;
             rows.extend(files.into_iter().map(|(t, f)| (t, Err(f))));
         }
         rows.sort_by_key(|row| std::cmp::Reverse(row.0));
         rows.truncate(limit);
         let disk: Vec<(u64, agent_session::SessionFile)> = rows.iter().filter_map(|(t, r)| r.as_ref().err().map(|f| (*t, f.clone()))).collect();
-        let mut views: HashMap<String, Value> = tokio::task::spawn_blocking(move || disk.into_iter().filter_map(|(t, f)| disk_view(&f, t).map(|v| (f.id, v))).collect()).await.unwrap_or_default();
+        let mut views: HashMap<String, Value> = match dir {
+            Some(dir) if !disk.is_empty() => blocking::run(&dir, self.fs_timeout, move |_| disk.into_iter().filter_map(|(t, f)| disk_view(&f, t).map(|v| (f.id, v))).collect()).await?,
+            _ => HashMap::new(),
+        };
         let mut out = vec![];
         for (updated_at, row) in rows {
             match row {
                 Ok(h) => out.push(json!({
                     "sessionId": h.id, "profile": h.profile, "provider": h.provider_id(), "account": h.account, "model": h.model(), "cwd": h.cwd, "sessionRoot": h.session_root,
-                    "createdAt": h.hooks.created_at(), "updatedAt": updated_at, "messageCount": h.agent.messages().await.len(),
+                    "createdAt": h.hooks.created_at(), "updatedAt": updated_at, "messageCount": h.agent.message_count(),
                     "inMemory": true, "running": h.agent.is_running(), "persisted": h.hooks.path().is_some(), "ephemeral": h.ephemeral, "title": h.hooks.title(),
                 })),
                 Err(f) => out.extend(views.remove(&f.id)),
             }
         }
-        out
+        Ok(out)
     }
 
     /// 删除会话：内存里的会话被移除并中止（JSONL 保留）；`purge` 时同时删除 JSONL。
     /// None：该 client 既没有这个内存会话、也没有这个会话文件（404）。
-    pub fn delete_session(&self, client: &Client, id: &str, purge: bool) -> anyhow::Result<Option<DeleteOutcome>> {
+    pub async fn delete_session(self: &Arc<Self>, client: &Client, id: &str, purge: bool) -> anyhow::Result<Option<DeleteOutcome>> {
+        // 中止运行不访问文件系统，路径卡住时也立即生效
         let removed = self.remove_handle(client, id);
+        if let Some(h) = removed.as_ref().filter(|_| !purge) {
+            // 客户端可能马上恢复这个会话，那时旧的 run 不能还在写同一个文件
+            let _ = tokio::time::timeout(SETTLE_LIMIT, h.settled()).await;
+            h.hooks.save_queued().await;
+            h.hooks.warn_unsaved();
+        }
+        let dir = match self.client_session_dir(&client.name) {
+            Some(dir) if purge || removed.is_none() => dir,
+            _ => return Ok(removed.map(|_| DeleteOutcome { in_memory: true, purged: false })),
+        };
+        let (hub, client, id) = (self.clone(), client.clone(), id.to_string());
+        blocking::run_exclusive(&session_key(&dir, &id), self.fs_timeout, move |_| hub.delete_file(&client, &id, &dir, removed, purge)).await?
+    }
+
+    /// [`Self::delete_session`] 访问文件系统的部分，与恢复同一会话互斥。
+    fn delete_file(&self, client: &Client, id: &str, dir: &Path, removed: Option<Arc<SessionHandle>>, purge: bool) -> anyhow::Result<Option<DeleteOutcome>> {
+        // 等待期间这个会话可能刚好恢复完成
+        let removed = removed.or_else(|| self.remove_handle(client, id));
         let file = match &removed {
             Some(h) if purge => h.hooks.detach(),
-            Some(h) => h.hooks.path(),
-            None => self.client_session_dir(&client.name).and_then(|d| agent_session::find(&d, id)),
+            Some(_) => None,
+            None => agent_session::find(dir, id),
         };
-        if removed.is_none() && file.is_none() {
-            return Ok(None);
-        }
-        let mut purged = false;
-        if purge {
-            if let Some(path) = &file {
+        let in_memory = removed.is_some();
+        let purged = match file {
+            Some(path) if purge => {
                 std::fs::remove_file(path)?;
-                purged = true;
                 tracing::info!(session_id = %id, bot = %client.name, "session JSONL purged");
+                true
             }
-        }
-        Ok(Some(DeleteOutcome { in_memory: removed.is_some(), purged }))
+            None if !in_memory => return Ok(None),
+            _ => false,
+        };
+        Ok(Some(DeleteOutcome { in_memory, purged }))
     }
 }
 

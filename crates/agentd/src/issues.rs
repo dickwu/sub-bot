@@ -3,6 +3,7 @@ use crate::{
     config::{AlertsConfig, ResolvedTarget},
     webhook::{Deliverer, DeliveryState, DeliveryStatus, RetryPolicy},
 };
+use agent_core::blocking::{run_in_place, FS_TIMEOUT};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -210,6 +211,12 @@ struct State {
     dropped: u64,
     busy: bool,
 }
+impl State {
+    fn expire_routes(&mut self) {
+        let now = tokio::time::Instant::now();
+        self.routes.retain(|_, (_, _, deadline)| *deadline > now);
+    }
+}
 type DedupKey = (String, String, Option<String>, Option<String>, Option<String>);
 struct Aggregate {
     first: IssueEvent,
@@ -219,12 +226,14 @@ struct Aggregate {
 pub struct Reporter {
     store: Mutex<Option<std::sync::Weak<crate::store::Store>>>,
     state: Mutex<State>,
-    notify: Notify,
+    notify: Arc<Notify>,
     capacity: usize,
     window: Duration,
     alerts: Vec<ResolvedTarget>,
     secrets: Mutex<Vec<String>>,
     log_path: Option<PathBuf>,
+    /// Limit for a single write to issues.log
+    log_limit: Duration,
     io_errors: AtomicU64,
     inflight: AtomicUsize,
     flushing: AtomicBool,
@@ -250,18 +259,19 @@ impl Reporter {
         Self {
             store: Mutex::new(None),
             state: Mutex::new(State::default()),
-            notify: Notify::new(),
+            notify: Arc::default(),
             capacity: cfg.queue_capacity.max(1),
             window: Duration::from_secs(cfg.dedup_window_secs),
             alerts: cfg.resolved.clone(),
             secrets: Mutex::new(secrets),
             log_path: log_dir.map(|p| p.join("issues.log")),
+            log_limit: FS_TIMEOUT,
             io_errors: AtomicU64::new(0),
             inflight: AtomicUsize::new(0),
             flushing: AtomicBool::new(false),
             summaries: AtomicUsize::new(0),
             semaphore: Arc::new(Semaphore::new(32)),
-            deliverer: Deliverer::new(agent_ai::http::client(), policy),
+            deliverer: Deliverer::new(policy),
             disabled,
         }
     }
@@ -272,18 +282,18 @@ impl Reporter {
                 r.io_errors.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let weak = Arc::downgrade(&r);
+        let (weak, notify) = (Arc::downgrade(&r), r.notify.clone());
         tokio::spawn(async move {
             let mut dedup: HashMap<DedupKey, Aggregate> = HashMap::new();
-            loop {
-                let Some(r) = weak.upgrade() else { break };
-                r.drain(&mut dedup);
-                // Do not retain the reporter forever when the owner disappears.
-                let notify = r.notify.notified();
-                tokio::select! { _ = notify => {}, _ = tokio::time::sleep(Duration::from_millis(25)) => {} }
-                if Arc::strong_count(&r) == 1 {
-                    break;
-                }
+            // Waiting holds no strong reference: when the owner disappears, `Drop` wakes this task up and it ends.
+            while let Some(window_end) = weak.upgrade().map(|r| r.drain(&mut dedup)) {
+                let window_end = async {
+                    match window_end {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! { _ = notify.notified() => {}, _ = window_end => {} }
             }
         });
         r
@@ -347,6 +357,8 @@ impl Reporter {
     }
     pub fn unsubscribe(&self, key: &ScopeKey) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Without new issues nothing else would drop the expired ones.
+        state.expire_routes();
         if let Some((client, targets)) = state.subscriptions.remove(key) {
             if let Some(deadline) = tokio::time::Instant::now().checked_add(self.window) {
                 state.routes.insert(key.clone(), (client, targets, deadline));
@@ -359,26 +371,18 @@ impl Reporter {
         events.reverse();
         events
     }
-    fn drain(self: &Arc<Self>, dedup: &mut HashMap<DedupKey, Aggregate>) {
+    /// Processes everything queued. Returns when the next dedup window ends.
+    fn drain(self: &Arc<Self>, dedup: &mut HashMap<DedupKey, Aggregate>) -> Option<tokio::time::Instant> {
         let (events, dropped) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.routes.retain(|_, (_, _, deadline)| *deadline > tokio::time::Instant::now());
+            state.expire_routes();
             state.busy = true;
             (std::mem::take(&mut state.queue), std::mem::take(&mut state.dropped))
         };
         let now = tokio::time::Instant::now();
         let flushing = self.flushing.load(Ordering::SeqCst);
-        let expired: Vec<_> = dedup.iter().filter(|(_, a)| flushing || a.deadline <= now).map(|(k, _)| k.clone()).collect();
-        for key in expired {
-            if let Some(mut a) = dedup.remove(&key) {
-                if a.suppressed > 0 {
-                    // Summary count includes the first, already delivered event (suppressed + 1).
-                    a.first.count = a.suppressed.saturating_add(1);
-                    a.first.id = uuid::Uuid::new_v4().to_string();
-                    a.first.ts = now_ms();
-                    self.deliver(a.first);
-                }
-            }
+        for (_, window) in dedup.extract_if(|_, a| flushing || a.deadline <= now) {
+            self.deliver_summary(window);
         }
         if dropped > 0 {
             let mut event = IssueEvent::new(Severity::Warn, "issues_dropped", "runtime", "issue queue overflow; oldest events dropped").details(json!({"dropped": dropped}));
@@ -410,14 +414,8 @@ impl Reporter {
             if !self.window.is_zero() && !flushing && event.kind != "webhook_delivery_failed" {
                 // Bound dedup bookkeeping too. Evicting a window emits its pending summary.
                 if dedup.len() >= 1000 {
-                    if let Some(key) = dedup.keys().next().cloned() {
-                        if let Some(mut a) = dedup.remove(&key) {
-                            if a.suppressed > 0 {
-                                a.first.count = a.suppressed.saturating_add(1);
-                                a.first.id = uuid::Uuid::new_v4().to_string();
-                                self.deliver(a.first);
-                            }
-                        }
+                    if let Some(window) = dedup.keys().next().cloned().and_then(|key| dedup.remove(&key)) {
+                        self.deliver_summary(window);
                     }
                 }
                 if let Some(deadline) = now.checked_add(self.window) {
@@ -428,10 +426,17 @@ impl Reporter {
         }
         self.summaries.store(dedup.values().filter(|a| a.suppressed > 0).count(), Ordering::SeqCst);
         self.state.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
+        dedup.values().map(|a| a.deadline).min()
+    }
+    /// End of a dedup window. The count includes the first, already delivered event (suppressed + 1).
+    fn deliver_summary(self: &Arc<Self>, window: Aggregate) {
+        if window.suppressed > 0 {
+            self.deliver(IssueEvent { id: uuid::Uuid::new_v4().to_string(), ts: now_ms(), count: window.suppressed.saturating_add(1), ..window.first });
+        }
     }
     pub fn subscription_targets(&self, scope: &IssueScope) -> Vec<ResolvedTarget> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.routes.retain(|_, (_, _, deadline)| *deadline > tokio::time::Instant::now());
+        state.expire_routes();
         let mut targets = Vec::new();
         for key in [scope.session_id.as_ref().map(|s| ScopeKey::Session(s.clone())), scope.task_id.as_ref().map(|s| ScopeKey::Task(s.clone()))].into_iter().flatten() {
             let route = state.subscriptions.get(&key).map(|(client, targets)| (client, targets)).or_else(|| state.routes.get(&key).map(|(c, ts, _)| (c, ts)));
@@ -444,6 +449,11 @@ impl Reporter {
         targets
     }
     fn emit(self: &Arc<Self>, event: IssueEvent) {
+        self.record(&event);
+        self.deliver(event);
+    }
+    /// Recent issues and issues.log, without delivery.
+    fn record(&self, event: &IssueEvent) {
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.recent.len() == 1000 {
@@ -451,20 +461,16 @@ impl Reporter {
             }
             state.recent.push_back(event.clone());
         }
-        self.append_log(&event);
-        self.deliver(event);
+        self.append_log(event);
     }
     fn append_log(&self, event: &IssueEvent) {
-        if let Some(path) = &self.log_path {
-            let result = (|| -> std::io::Result<()> {
-                let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
-                let mut line = serde_json::to_vec(event)?;
-                line.push(b'\n');
-                file.write_all(&line)
-            })();
-            if result.is_err() {
-                self.io_errors.fetch_add(1, Ordering::Relaxed);
-            }
+        let Some(path) = &self.log_path else { return };
+        let Ok(mut line) = serde_json::to_vec(event) else { return };
+        line.push(b'\n');
+        let log = path.clone();
+        let written = run_in_place(path, self.log_limit, move |_| std::fs::OpenOptions::new().create(true).append(true).open(log)?.write_all(&line));
+        if !matches!(written, Ok(Ok(()))) {
+            self.io_errors.fetch_add(1, Ordering::Relaxed);
         }
     }
     /// Delivery snapshots (including summaries) must not create additional recent issues.
@@ -522,6 +528,11 @@ impl Reporter {
         failure.excluded_target = Some(normalize_url(url));
         failure
     }
+    /// 去重窗口里还没有发出的汇总数。
+    #[cfg(test)]
+    pub(crate) fn pending_summaries(&self) -> usize {
+        self.summaries.load(Ordering::SeqCst)
+    }
     pub async fn flush(&self, timeout: Duration) {
         if self.disabled {
             return;
@@ -555,22 +566,7 @@ impl Reporter {
     /// Synchronous CLI/startup path: still records JSONL/recent, without duplicate background delivery.
     pub async fn test_alerts(&self, event: IssueEvent) -> Vec<(String, DeliveryStatus)> {
         let event = self.sanitize(event);
-        {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.recent.len() == 1000 {
-                state.recent.pop_front();
-            }
-            state.recent.push_back(event.clone());
-        }
-        if let Some(path) = &self.log_path {
-            let result = (|| -> std::io::Result<()> {
-                let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
-                writeln!(f, "{}", json!(event))
-            })();
-            if result.is_err() {
-                self.io_errors.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        self.record(&event);
         futures::future::join_all(self.alerts.iter().map(|target| {
             let event = &event;
             async move {
@@ -582,6 +578,11 @@ impl Reporter {
             }
         }))
         .await
+    }
+}
+impl Drop for Reporter {
+    fn drop(&mut self) {
+        self.notify.notify_one();
     }
 }
 fn normalize_url(url: &str) -> String {
@@ -720,6 +721,49 @@ mod tests {
         assert!(r.recent(Some("other"), 0, 10).is_empty());
         assert!(r.recent(None, u64::MAX, 10).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 上报循环只应被新事件和去重窗口到期唤醒。
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_reporter_does_not_wake_up() {
+        let r = Reporter::new(&AlertsConfig::default(), None, vec![]);
+        r.report(event("one", Severity::Error));
+        r.report(event("one", Severity::Error));
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let before = metrics.worker_park_count(0);
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        let wakeups = metrics.worker_park_count(0) - before;
+        assert!(wakeups < 10, "{wakeups} wake-ups in an hour without any issue");
+    }
+
+    #[tokio::test]
+    async fn the_reporting_task_ends_with_the_reporter() {
+        let r = Reporter::new(&AlertsConfig::default(), None, vec![]);
+        let metrics = tokio::runtime::Handle::current().metrics();
+        tokio::task::yield_now().await;
+        assert_eq!(metrics.num_alive_tasks(), 1);
+        drop(r);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while metrics.num_alive_tasks() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the task outlives its reporter");
+    }
+
+    /// 结束的任务在窗口期内仍能收到迟到的问题；过期之后不能一直占着内存，即使再也没有新问题。
+    #[tokio::test(start_paused = true)]
+    async fn expired_routes_are_forgotten_without_new_issues() {
+        let r = Reporter::new(&AlertsConfig { dedup_window_secs: 1, ..Default::default() }, None, vec![]);
+        for n in 0..10 {
+            let key = ScopeKey::Task(n.to_string());
+            r.subscribe(key.clone(), "bot".into(), vec![]);
+            r.unsubscribe(&key);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        assert!(r.state.lock().unwrap().routes.len() <= 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -999,6 +1043,28 @@ mod tests {
         r.flush(Duration::from_secs(1)).await;
         assert_eq!(start.elapsed(), Duration::from_secs(1));
         r.inflight.store(0, Ordering::SeqCst);
+    }
+
+    /// The volume with issues.log hangs: exactly then the alerts are needed, so they must not wait for the log.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hung_issue_log_does_not_hold_back_the_reporter() {
+        let dir = crate::sessions_tests::TempDir::new();
+        let mut r = Reporter::build(&AlertsConfig::default(), Some(dir.0.clone()), vec![], policy(), false);
+        r.log_limit = Duration::from_millis(500);
+        let path = dir.0.join("issues.log");
+        let hung = crate::hung_fs_tests::hang_file(&path);
+        let started = std::time::Instant::now();
+        for _ in 0..5 {
+            r.record(&event("one", Severity::Error));
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "every issue waited for the hung log");
+        assert_eq!((r.recent(None, 0, 10).len(), r.io_errors.load(Ordering::Relaxed)), (5, 5));
+        drop(hung);
+        crate::hung_fs_tests::eventually("the log did not recover", async || {
+            r.record(&event("two", Severity::Error));
+            path.is_file()
+        })
+        .await;
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 use crate::{
     config::{Client, Config, ResolvedTarget, TargetSpec, MAX_TARGETS},
-    hub::{AccountNotAllowed, DepthLocked, Hub, SessionHandle, SessionRequest, TaskStatus, TooManySessions, WebhookQueue},
+    hub::{AccountNotAllowed, DepthLocked, Hub, SessionHandle, SessionRequest, Submission, TaskRejected, TaskStatus, TooManySessions, WebhookQueue},
     issues::Severity,
     routing::Depth,
     sessions::{CompactError, ResumeFailed},
@@ -8,7 +8,7 @@ use crate::{
     workdir::CwdError,
 };
 use agent_ai::{Message, ThinkingLevel};
-use agent_core::AgentEvent;
+use agent_core::{blocking::BlockingError, AgentEvent};
 use axum::{
     extract::{Extension, FromRequest, Path, Query, Request, State},
     http::StatusCode,
@@ -173,7 +173,20 @@ fn apply_overrides(h: &SessionHandle, effort: Option<ThinkingLevel>, depth: Opti
     Ok(())
 }
 
+pub(crate) fn error(status: StatusCode, message: impl std::fmt::Display) -> Response {
+    (status, Json(json!({"error": message.to_string()}))).into_response()
+}
+
+/// 文件系统在时限内没有响应：不是请求本身的错误，路径恢复后重试即可。
+fn filesystem_error(e: &BlockingError) -> (StatusCode, Json<serde_json::Value>) {
+    let status = if *e == BlockingError::Panicked { StatusCode::INTERNAL_SERVER_ERROR } else { StatusCode::SERVICE_UNAVAILABLE };
+    (status, Json(json!({"error": e.to_string()})))
+}
+
 fn session_request_error(e: anyhow::Error) -> (StatusCode, Json<serde_json::Value>) {
+    if let Some(e) = e.downcast_ref::<BlockingError>() {
+        return filesystem_error(e);
+    }
     let status = if e.is::<TooManySessions>() {
         StatusCode::TOO_MANY_REQUESTS
     } else if e.is::<AccountNotAllowed>() {
@@ -205,7 +218,10 @@ pub(crate) async fn load_session(hub: &Arc<Hub>, c: &Client, id: &str) -> Result
         }
         Err(e) => {
             tracing::error!(session_id = %id, error = %e, "session rehydration failed");
-            Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "session could not be loaded"}))))
+            match e.downcast_ref::<BlockingError>() {
+                Some(e) => Err(filesystem_error(e)),
+                None => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "session could not be loaded"})))),
+            }
         }
     }
 }
@@ -221,7 +237,8 @@ async fn list_sessions(State(st): State<AppState>, Extension(c): Caller, Query(q
     if limit == 0 || limit > 1000 {
         return Err(bad_request("limit must be between 1 and 1000"));
     }
-    Ok(Json(json!({"sessions": st.hub.list_sessions(&c, limit).await})).into_response())
+    let sessions = st.hub.list_sessions(&c, limit).await.map_err(|e| filesystem_error(&e))?;
+    Ok(Json(json!({"sessions": sessions})).into_response())
 }
 
 #[derive(Deserialize, Default)]
@@ -278,13 +295,18 @@ struct DeleteQuery {
 
 /// 默认只从内存删除（JSONL 保留，之后仍可按 id 恢复）；`?purge=true` 同时删除 JSONL。
 async fn delete_session(State(st): State<AppState>, Extension(c): Caller, Path(id): Path<String>, Query(q): Query<DeleteQuery>) -> ApiResult {
-    match st.hub.delete_session(&c, &id, q.purge) {
+    // 独立任务：会话马上离开内存，客户端断开也不能中途丢下补写、清除和日志
+    let deletion = tokio::spawn(tracing::Instrument::in_current_span(async move {
+        let deleted = st.hub.delete_session(&c, &id, q.purge).await;
+        deleted.inspect_err(|e| tracing::error!(session_id = %id, error = %e, "session purge failed"))
+    }));
+    match deletion.await.unwrap_or_else(|e| Err(e.into())) {
         Ok(Some(outcome)) => Ok(Json(json!({"deleted": true, "inMemory": outcome.in_memory, "purged": outcome.purged})).into_response()),
         Ok(None) => Err(not_found()),
-        Err(e) => {
-            tracing::error!(session_id = %id, error = %e, "session purge failed");
-            Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "session file could not be deleted"}))))
-        }
+        Err(e) => match e.downcast_ref::<BlockingError>() {
+            Some(e) => Err(filesystem_error(e)),
+            None => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "session file could not be deleted"})))),
+        },
     }
 }
 
@@ -357,7 +379,7 @@ async fn models(State(st): State<AppState>, Extension(c): Caller, Query(q): Quer
 async fn create_session(State(st): State<AppState>, Extension(c): Caller, body: axum::body::Bytes) -> ApiResult {
     // 允许空请求体（全部默认值）
     let b: SessionRequest = if body.iter().all(u8::is_ascii_whitespace) { SessionRequest::default() } else { serde_json::from_slice(&body).map_err(bad_request)? };
-    let h = st.hub.create_session(&c, b).map_err(session_request_error)?;
+    let h = st.hub.create_session_async(&c, b, false).await.map_err(session_request_error)?;
     Ok((StatusCode::CREATED, Json(st.hub.session_view(&h))).into_response())
 }
 
@@ -377,18 +399,19 @@ struct PromptBody {
 
 async fn prompt(State(st): State<AppState>, Extension(c): Caller, Path(id): Path<String>, request_id: Option<Extension<RequestId>>, ApiJson(b): ApiJson<PromptBody>) -> ApiResult {
     let h = session(&st, &c, &id).await?;
-    st.hub.check_session_cwd(&h, b.cwd.as_deref()).map_err(session_request_error)?;
+    st.hub.check_session_cwd_async(&h, b.cwd.as_deref()).await.map_err(session_request_error)?;
     if let Some(Extension(id_value)) = request_id {
         h.set_request_id(id_value.0);
     }
     apply_overrides(&h, b.reasoning_effort, b.depth)?;
-    let d = st.hub.submit(&c, &id, b.message, b.mode.as_deref()).ok_or_else(not_found)?;
+    let d = st.hub.submit(&c, &id, b.message, b.mode.as_deref()).ok_or_else(not_found)?.disposition;
     Ok((StatusCode::ACCEPTED, Json(json!({"disposition": d}))).into_response())
 }
 
-fn sse_stream(rx: tokio::sync::broadcast::Receiver<AgentEvent>, stop_on_settled: bool, h: Arc<SessionHandle>) -> impl Stream<Item = Result<Event, Infallible>> {
+/// 只弱引用会话：会话被删除、过期或 daemon 关闭时流随之结束，否则客户端会一直连着一个再也没有事件的会话，它的上下文也无法释放。
+fn sse_stream(rx: tokio::sync::broadcast::Receiver<AgentEvent>, stop_on_settled: bool, h: &Arc<SessionHandle>) -> impl Stream<Item = Result<Event, Infallible>> {
     // 用 unfold 在发出 agent_settled 后立即结束流（take_while 要等到下一个事件才会结束，导致 /v1/chat 流挂起）
-    futures::stream::unfold((rx, false, h), move |(mut rx, done, h)| async move {
+    futures::stream::unfold((rx, false, Arc::downgrade(h)), move |(mut rx, done, h)| async move {
         if done {
             return None;
         }
@@ -399,7 +422,9 @@ fn sse_stream(rx: tokio::sync::broadcast::Receiver<AgentEvent>, stop_on_settled:
                     return Some((ev, (rx, settled, h)));
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    h.report_lag(n);
+                    if let Some(h) = h.upgrade() {
+                        h.report_lag(n);
+                    }
                     tracing::warn!(issue = "typed", skipped = n, "SSE subscriber lagged; events dropped")
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
@@ -416,7 +441,7 @@ fn sse_stream(rx: tokio::sync::broadcast::Receiver<AgentEvent>, stop_on_settled:
 
 async fn events(State(st): State<AppState>, Extension(c): Caller, Path(id): Path<String>) -> ApiResult {
     let h = session(&st, &c, &id).await?;
-    Ok(Sse::new(sse_stream(h.subscribe(), false, h)).keep_alive(Default::default()).into_response())
+    Ok(Sse::new(sse_stream(h.subscribe(), false, &h)).keep_alive(Default::default()).into_response())
 }
 
 async fn abort(State(st): State<AppState>, Extension(c): Caller, Path(id): Path<String>) -> ApiResult {
@@ -450,9 +475,12 @@ async fn issues(State(st): State<AppState>, Extension(c): Caller, Query(q): Quer
 
 /// `GET /v1/usage`：与 `sub-bot usage` 相同的过滤与 JSON 形状。任何有效 token 均可查询本机用量（不含密钥）。
 async fn usage(State(st): State<AppState>, Extension(_c): Caller, Query(q): Query<crate::usage::cli::UsageParams>) -> ApiResult {
-    match crate::usage::cli::report_for_hub(&st.hub, &q) {
-        Ok(report) => Ok(Json(report).into_response()),
-        Err(error) => Err(bad_request(error)),
+    // 要读取并解析范围内的全部日文件
+    let history = st.hub.config.data_dir().join(crate::usage::USAGE_DIR);
+    match st.hub.offload(&history, move |hub| crate::usage::cli::report_for_hub(hub, &q)).await {
+        Ok(Ok(report)) => Ok(Json(report).into_response()),
+        Ok(Err(error)) => Err(bad_request(error)),
+        Err(error) => Err(filesystem_error(&error)),
     }
 }
 
@@ -632,6 +660,48 @@ fn webhook_targets(c: &Client, callback: Option<&serde_json::Value>, events: &We
     Ok(targets)
 }
 
+/// 异步任务的 webhook：每个目标一个有序队列，只投递该目标订阅的事件。
+struct TaskWebhooks {
+    task_id: String,
+    targets: Vec<(ResolvedTarget, WebhookQueue)>,
+}
+
+impl TaskWebhooks {
+    fn new(hub: &Arc<Hub>, task_id: &str, targets: Vec<ResolvedTarget>) -> Self {
+        let queue = |target: ResolvedTarget| {
+            let queue = hub.webhook_queue(task_id.into(), target.target.clone());
+            (target, queue)
+        };
+        Self { task_id: task_id.into(), targets: targets.into_iter().map(queue).collect() }
+    }
+
+    fn send(&self, event: &'static str, data: serde_json::Value) {
+        for (_, queue) in self.targets.iter().filter(|(target, _)| target.wants(event)) {
+            let _ = queue.send((event, data.clone()));
+        }
+    }
+
+    /// 运行期间的事件：助手文本、工具完成、等待审批、回合预算。
+    fn forward(&self, session_id: &str, event: &AgentEvent) {
+        if self.targets.is_empty() {
+            return;
+        }
+        let id = self.task_id.as_str();
+        let progress = match event {
+            AgentEvent::MessageEnd { message: Message::Assistant(message) } => assistant_progress(id, message),
+            AgentEvent::ToolExecutionEnd { tool_name, tool_call_id, is_error, .. } => Some(json!({"taskId": id, "toolName": tool_name, "toolCallId": tool_call_id, "isError": is_error})),
+            _ => None,
+        };
+        let payload = progress
+            .map(|data| ("task.progress", data))
+            .or_else(|| crate::approvals::payload(Some(id), session_id, event).map(|data| (crate::approvals::WEBHOOK_EVENT, data)))
+            .or_else(|| crate::turns::payload(Some(id), session_id, event));
+        if let Some((name, data)) = payload {
+            self.send(name, data);
+        }
+    }
+}
+
 /// 一步到位接口：给只想“发一句话拿回答”的 bot 用。
 async fn chat(State(st): State<AppState>, Extension(c): Caller, request_id: Option<Extension<RequestId>>, ApiJson(mut b): ApiJson<ChatBody>) -> ApiResult {
     if st.hub.is_shutting_down() {
@@ -646,7 +716,7 @@ async fn chat(State(st): State<AppState>, Extension(c): Caller, request_id: Opti
     let h = match b.session_id {
         Some(id) => {
             let h = session(&st, &c, &id).await?;
-            st.hub.check_session_cwd(&h, b.session.cwd.as_deref()).map_err(session_request_error)?;
+            st.hub.check_session_cwd_async(&h, b.session.cwd.as_deref()).await.map_err(session_request_error)?;
             apply_overrides(&h, b.reasoning_effort, b.depth)?;
             h
         }
@@ -654,15 +724,12 @@ async fn chat(State(st): State<AppState>, Extension(c): Caller, request_id: Opti
             b.session.reasoning_effort = b.reasoning_effort.or(b.session.reasoning_effort);
             b.session.depth = b.depth.or(b.session.depth);
             b.session.account = b.account.or(b.session.account);
-            st.hub.create_chat_session(&c, b.session).map_err(session_request_error)?
+            st.hub.create_session_async(&c, b.session, true).await.map_err(session_request_error)?
         }
     };
     if let Some(Extension(id)) = request_id {
         h.set_request_id(id.0);
     }
-    let rx = h.subscribe(); // 先订阅再提交，避免漏事件
-    let approval_rx = b.asynchronous.then(|| h.subscribe());
-    let turns_rx = b.asynchronous.then(|| h.subscribe());
     let submit_error = || {
         if st.hub.is_shutting_down() {
             (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "server is shutting down"})))
@@ -671,29 +738,13 @@ async fn chat(State(st): State<AppState>, Extension(c): Caller, request_id: Opti
         }
     };
     if b.asynchronous {
-        let task = st.hub.submit_task(&c, &h.id, b.message, &targets).ok_or_else(submit_error)?;
+        let (task, events) = st.hub.submit_task(&c, &h.id, b.message, &targets).map_err(|e| match e {
+            TaskRejected::NoSession => submit_error(),
+            TaskRejected::Unresponsive(e) => filesystem_error(&e),
+            TaskRejected::NotSaved => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "task could not be saved"}))),
+        })?;
+        let webhooks = TaskWebhooks::new(&st.hub, &task.task_id, targets);
         let status_url = format!("/v1/tasks/{}", task.task_id);
-        let queues: Vec<_> = targets
-            .into_iter()
-            .map(|target| {
-                let queue = st.hub.webhook_queue(task.task_id.clone(), target.target.clone());
-                (target, queue)
-            })
-            .collect();
-        let approval_queues: Vec<_> = queues.iter().filter(|(t, _)| t.wants(crate::approvals::WEBHOOK_EVENT)).map(|(_, q)| q.clone()).collect();
-        if let (Some(approval_rx), false) = (approval_rx, approval_queues.is_empty()) {
-            crate::approvals::forward_to_webhooks(task.task_id.clone(), h.clone(), approval_rx, approval_queues);
-        }
-        let turn_queues: Vec<_> = queues
-            .iter()
-            .filter_map(|(t, q)| {
-                let wanted: Vec<_> = crate::turns::WEBHOOK_EVENTS.into_iter().filter(|e| t.wants(e)).collect();
-                (!wanted.is_empty()).then(|| (wanted, q.clone()))
-            })
-            .collect();
-        if let (Some(turns_rx), false) = (turns_rx, turn_queues.is_empty()) {
-            crate::turns::forward_to_webhooks(task.task_id.clone(), h.clone(), turns_rx, turn_queues);
-        }
         let response = (
             StatusCode::ACCEPTED,
             [("location", status_url.clone())],
@@ -704,8 +755,11 @@ async fn chat(State(st): State<AppState>, Extension(c): Caller, request_id: Opti
             .into_response();
         // Detached from the request future: disconnecting cannot cancel the run or its result.
         tokio::spawn(async move {
-            let progress: Vec<_> = queues.iter().filter(|(t, _)| t.wants("task.progress")).map(|(_, q)| q.clone()).collect();
-            let outcome = std::panic::AssertUnwindSafe(collect_chat(&h, rx, timeout_secs, Some((&task.task_id, &progress)))).catch_unwind().await;
+            let abort = || {
+                h.agent.abort();
+                true
+            };
+            let outcome = std::panic::AssertUnwindSafe(collect_chat(&h, events, timeout_secs, Some(&webhooks), abort)).catch_unwind().await;
             let outcome = outcome.unwrap_or_else(|_| {
                 h.agent.abort();
                 h.report_issue(Severity::Fatal, "task_panic", "runtime", "Internal panic", json!({}));
@@ -714,11 +768,7 @@ async fn chat(State(st): State<AppState>, Extension(c): Caller, request_id: Opti
                 ChatOutcome { status: TaskStatus::Failed, body }
             });
             if let Some(task) = st.hub.finish_task(&task.task_id, outcome.status, outcome.body) {
-                for (target, queue) in queues {
-                    if target.wants("task.completed") {
-                        let _ = queue.send(("task.completed", json!(task)));
-                    }
-                }
+                webhooks.send("task.completed", json!(task));
             }
             // Allow the independent source observer to flush finishing events before removing routes.
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -726,13 +776,28 @@ async fn chat(State(st): State<AppState>, Extension(c): Caller, request_id: Opti
         });
         return Ok(response);
     }
-    st.hub.submit(&c, &h.id, b.message, None).ok_or_else(submit_error)?;
+    let Submission { events, run, .. } = st.hub.submit(&c, &h.id, b.message, None).ok_or_else(submit_error)?;
     if b.stream {
-        let mut response = Sse::new(sse_stream(rx, true, h.clone())).into_response();
+        // keep-alive：模型长时间思考时没有事件，代理和客户端不应因此断开连接
+        let mut response = Sse::new(sse_stream(events, true, &h)).keep_alive(Default::default()).into_response();
         response.headers_mut().insert("x-session-id", h.id.parse().expect("UUID header"));
         return Ok(response);
     }
-    let outcome = collect_chat(&h, rx, timeout_secs, None).await;
+    // 独立任务：客户端断开只丢弃响应，运行仍受 timeoutSecs 限制。
+    // 但没有人在等的请求不能中止别人的工作：断开之后，只有别的提交也都不再需要这个 run 时才中止。
+    let disconnected = tokio_util::sync::CancellationToken::new();
+    let _on_disconnect = disconnected.clone().drop_guard();
+    let collect = tokio::spawn(tracing::Instrument::in_current_span(async move {
+        let abort = || {
+            if disconnected.is_cancelled() {
+                return h.abandon_run(run);
+            }
+            h.agent.abort();
+            true
+        };
+        collect_chat(&h, events, timeout_secs, None, abort).await
+    }));
+    let outcome = collect.await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "internal error"}))))?;
     let status = if outcome.status == TaskStatus::Timeout { StatusCode::GATEWAY_TIMEOUT } else { StatusCode::OK };
     Ok((status, Json(outcome.body)).into_response())
 }
@@ -743,7 +808,8 @@ struct ChatOutcome {
 }
 
 /// Shared sync/async event collection, including partial text and the abort grace period.
-async fn collect_chat(h: &SessionHandle, mut rx: tokio::sync::broadcast::Receiver<AgentEvent>, timeout_secs: u64, progress: Option<(&str, &[WebhookQueue])>) -> ChatOutcome {
+/// `abort` is called at the deadline. If it returns false, the run goes on for others and collecting just ends.
+async fn collect_chat(h: &SessionHandle, mut rx: tokio::sync::broadcast::Receiver<AgentEvent>, timeout_secs: u64, webhooks: Option<&TaskWebhooks>, abort: impl Fn() -> bool) -> ChatOutcome {
     let mut new_messages: Vec<Message> = vec![];
     let mut segment_start = 0;
     let mut partial_text = String::new();
@@ -759,18 +825,20 @@ async fn collect_chat(h: &SessionHandle, mut rx: tokio::sync::broadcast::Receive
         let event = tokio::select! {
             biased;
             _ = tokio::time::sleep_until(deadline) => {
-                if timed_out {
+                if timed_out || !abort() {
                     break;
                 }
                 timed_out = true;
                 h.report_issue(Severity::Warn, "run_timeout", "http", "Chat timed out", json!({}));
                 tracing::warn!(issue = "typed", session_id = %h.id, "chat timed out");
-                h.agent.abort();
                 deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
                 continue;
             }
             event = rx.recv() => event,
         };
+        if let (Some(webhooks), Ok(event)) = (webhooks, &event) {
+            webhooks.forward(&h.id, event);
+        }
         match event {
             Ok(AgentEvent::AgentStart) => {
                 segment_start = new_messages.len();
@@ -779,23 +847,7 @@ async fn collect_chat(h: &SessionHandle, mut rx: tokio::sync::broadcast::Receive
             Ok(AgentEvent::MessageStart { message: Message::Assistant(_) }) => message_text_start = partial_text.len(),
             Ok(AgentEvent::MessageRetry { .. }) => partial_text.truncate(message_text_start),
             Ok(AgentEvent::MessageUpdate { assistant_message_event: agent_ai::AssistantEvent::TextDelta { delta, .. } }) => partial_text.push_str(&delta),
-            Ok(AgentEvent::MessageEnd { message }) => {
-                if let (Some((id, queue)), Message::Assistant(a)) = (progress, &message) {
-                    if let Some(payload) = assistant_progress(id, a) {
-                        for queue in queue {
-                            let _ = queue.send(("task.progress", payload.clone()));
-                        }
-                    }
-                }
-                new_messages.push(message);
-            }
-            Ok(AgentEvent::ToolExecutionEnd { tool_name, tool_call_id, is_error, .. }) => {
-                if let Some((id, queue)) = progress {
-                    for queue in queue {
-                        let _ = queue.send(("task.progress", json!({"taskId": id, "toolName": tool_name, "toolCallId": tool_call_id, "isError": is_error})));
-                    }
-                }
-            }
+            Ok(AgentEvent::MessageEnd { message }) => new_messages.push(message),
             Ok(AgentEvent::AgentEnd { messages }) => {
                 // AgentEnd 是权威快照，也补齐广播丢失的消息；不重复 MessageEnd。
                 new_messages.truncate(segment_start);

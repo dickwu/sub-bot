@@ -1,6 +1,7 @@
 //! MCP 单元测试：配置校验、命名、schema 清洗、结果映射；streamable HTTP 传输用进程内的 rmcp 服务器（dev-dependency）。
 //! stdio 子进程（假服务器 `sub-bot-fake-mcp`）的端到端测试见 tests/mcp_cli.rs。
 use super::{config::*, tool::*, *};
+use crate::sessions_tests::TempDir;
 use agent_ai::Content;
 use rmcp::{
     model::{CallToolResult, ErrorData, ListToolsResult, PaginatedRequestParams, ServerConfig},
@@ -241,6 +242,76 @@ async fn non_required_failures_warn_and_continue_required_fail_startup() {
     let err = McpManager::new(&cfg, Reporter::noop()).unwrap().start().await.unwrap_err();
     assert_eq!(err.server, "opt");
     assert!(err.to_string().starts_with("required MCP server 'opt' failed to start: cannot spawn"), "{err}");
+}
+
+// ---------- 重连与关闭 ----------
+
+/// 第一次启动立即退出、之后启动却从不应答 initialize 的服务器：重连会停在握手阶段。返回时已经启动失败一次。
+async fn stalls_on_reconnect() -> (McpManager, TempDir) {
+    let dir = TempDir::new();
+    let script = "if [ -e seen ]; then exec sleep 30; fi; touch seen; exit 1";
+    let cfg = cfg_from(json!({
+        "mcpServers": {"s": {"command": "/bin/sh", "args": ["-c", script], "cwd": dir.0, "startupTimeoutSecs": 20}},
+        "profiles": {"p": profile(json!({"mcpServers": ["s"]}))}
+    }))
+    .unwrap();
+    let manager = McpManager::new(&cfg, Reporter::noop()).unwrap();
+    manager.start().await.unwrap();
+    assert_eq!(manager.servers["s"].status(), Status::Failed);
+    (manager, dir)
+}
+
+async fn until_connecting(server: &Server) {
+    let connecting = async {
+        while server.status() != Status::Connecting {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), connecting).await.expect("no reconnect was attempted");
+}
+
+/// 停在 connecting 的服务器不会再自动重连，之后的会话就一直没有它的工具。
+#[tokio::test]
+async fn an_aborted_reconnect_can_be_tried_again() {
+    let (manager, _dir) = stalls_on_reconnect().await;
+    let server = manager.servers["s"].clone();
+    let cancel = CancellationToken::new();
+    let call = tokio::spawn({
+        let (server, cancel) = (server.clone(), cancel.clone());
+        async move { server.ensure(&cancel).await.map(|_| ()) }
+    });
+    until_connecting(&server).await;
+    cancel.cancel();
+    assert_eq!(call.await.unwrap(), Err("aborted".into()));
+    assert_eq!(server.status(), Status::Failed);
+}
+
+#[tokio::test]
+async fn shutdown_does_not_wait_for_a_background_reconnect() {
+    let (manager, _dir) = stalls_on_reconnect().await;
+    tokio::time::sleep(Duration::from_secs(BACKOFF_SECS[0])).await;
+    assert!(manager.profile_tool_names("p").is_empty());
+    until_connecting(&manager.servers["s"]).await;
+    tokio::time::timeout(Duration::from_secs(5), manager.shutdown()).await.expect("shutdown waited for the handshake of a server nobody needs any more");
+}
+
+/// 子进程要先 chdir + exec，spawn 才会返回；工作目录所在的卷没有响应时它会一起卡住。
+#[tokio::test]
+async fn a_server_on_an_unresponsive_volume_fails_to_start() {
+    let dir = TempDir::new();
+    let (_release, stuck) = std::sync::mpsc::channel::<()>();
+    let earlier = agent_core::blocking::run(&dir.0, Duration::from_millis(20), move |_| stuck.recv().is_ok()).await;
+    assert!(matches!(earlier, Err(agent_core::blocking::BlockingError::TimedOut(_))), "{earlier:?}");
+    let cfg = cfg_from(json!({
+        "mcpServers": {"s": {"command": "/bin/cat", "cwd": dir.0, "startupTimeoutSecs": 1}},
+        "profiles": {"p": profile(json!({"mcpServers": ["s"]}))}
+    }))
+    .unwrap();
+    let manager = McpManager::new(&cfg, Reporter::noop()).unwrap();
+    manager.start().await.unwrap();
+    let status = &manager.status(None, false)[0];
+    assert_eq!(status["status"], "failed");
+    assert!(status["lastError"].as_str().unwrap().contains("not responding"), "{status}");
 }
 
 // ---------- streamable HTTP：进程内 rmcp 服务器 ----------

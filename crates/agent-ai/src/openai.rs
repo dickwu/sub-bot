@@ -1,8 +1,7 @@
 //! OpenAI provider：Chat Completions（对应 pi `api/openai-completions.ts`）和 Responses API（`api/openai-responses.ts`，见 `responses.rs`）。
 //! 按 `Request.api` 选择；`auto` 时由 `models::default_api` 按模型决定。
 use crate::retry::{retry_after, CallError};
-use crate::{models::default_api, provider::*, types::*};
-use futures::StreamExt;
+use crate::{http::error_body, models::default_api, provider::*, sse::SseReader, types::*};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -195,6 +194,7 @@ impl Provider for OpenAiProvider {
     }
 
     fn list_models(&self) -> futures::future::BoxFuture<'_, Result<Vec<crate::models::ModelInfo>, String>> {
+        let safe = |text: String| self.api_key.redact(&text);
         Box::pin(async move {
             let started = std::time::Instant::now();
             let resp = self
@@ -205,12 +205,12 @@ impl Provider for OpenAiProvider {
                 .timeout(std::time::Duration::from_secs(30))
                 .send()
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| safe(e.to_string()))?;
             let status = resp.status();
-            let body = resp.text().await.map_err(|e| e.to_string())?;
+            let body = resp.text().await.map_err(|e| safe(e.to_string()))?;
             if !status.is_success() {
                 tracing::error!(status = status.as_u16(), "list models failed");
-                return Err(redact(&format!("OpenAI HTTP {status}: {body}")));
+                return Err(safe(format!("OpenAI HTTP {status}: {body}")));
             }
             let v: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
             let mut out: Vec<_> = v["data"]
@@ -246,6 +246,8 @@ impl Provider for OpenAiProvider {
                 let r = tokio::select! {
                     r = fut => Some(r),
                     _ = cancel.cancelled() => None,
+                    // 没有人再读事件流：立即断开，否则模型思考期间会一直占用连接（并计费）
+                    _ = tx.closed() => return,
                 };
                 let final_ev = match r {
                     Some(Ok(msg)) => AssistantEvent::Done { message: msg },
@@ -301,17 +303,26 @@ struct CallCtx {
 async fn run_with_retries(ctx: &CallCtx, req: Request, api: Api, tx: &mpsc::Sender<AssistantEvent>, attempt: &mut (Api, Option<ThinkingLevel>)) -> Result<AssistantMessage, CallError> {
     let max_retries = if req.raw_effort { 0 } else { req.llm_max_retries.unwrap_or(3) };
     let model = req.model.clone();
-    let mut state = (ctx, req, api, attempt);
+    let requested = if req.raw_effort { req.reasoning } else { crate::models::resolve_effort("openai", &req.model, req.reasoning).effective };
+    let mut state = (req, attempt);
     let retry_ctx = crate::retry::RetryCtx { provider: "openai", model: &model };
-    crate::retry::run_with_retries(&mut state, max_retries, tx, retry_ctx, |state, tx| Box::pin(run(state.0, state.1.clone(), state.2, tx, state.3))).await.map_err(|mut error| {
-        error.reason = redact(&if ctx.key.expose().is_empty() { error.reason } else { error.reason.replace(ctx.key.expose(), "[redacted]") });
-        error
+    crate::retry::run_with_retries(&mut state, max_retries, tx, retry_ctx, |(req, attempt), tx| {
+        // 每次尝试都要处理：被重试的错误也会进入日志和 Retry 事件
+        Box::pin(async move { run(ctx, req, requested, api, tx, attempt).await.map_err(|e| CallError { reason: ctx.key.redact(&e.reason), ..e }) })
     })
+    .await
 }
 
 /// 发请求；遇到推理强度相关的 400 时按错误类型调整（最多重试 2 次，且同样的请求不会重发），然后解析流。
-async fn run(ctx: &CallCtx, mut req: Request, mut api: Api, tx: mpsc::Sender<AssistantEvent>, attempt: &mut (Api, Option<ThinkingLevel>)) -> Result<AssistantMessage, CallError> {
-    let requested = if req.raw_effort { req.reasoning } else { crate::models::resolve_effort_quiet("openai", &req.model, req.reasoning).effective };
+/// `req.reasoning` 每次都由 `requested` 重新算出，所以各次尝试共用同一个请求（长会话的消息不必逐次复制）。
+async fn run(
+    ctx: &CallCtx,
+    req: &mut Request,
+    requested: Option<ThinkingLevel>,
+    mut api: Api,
+    tx: mpsc::Sender<AssistantEvent>,
+    attempt: &mut (Api, Option<ThinkingLevel>),
+) -> Result<AssistantMessage, CallError> {
     let auto = req.api == Api::Auto;
     let mut retries = 0;
     let mut tried: Vec<(Api, Option<ThinkingLevel>)> = vec![];
@@ -321,8 +332,8 @@ async fn run(ctx: &CallCtx, mut req: Request, mut api: Api, tx: mpsc::Sender<Ass
         tried.push((api, req.reasoning));
         *attempt = (api, req.reasoning);
         let (url, body) = match api {
-            Api::Responses => (format!("{}/responses", ctx.base_url), crate::responses::build_body(&req)),
-            _ => (format!("{}/chat/completions", ctx.base_url), build_body(&req)),
+            Api::Responses => (format!("{}/responses", ctx.base_url), crate::responses::build_body(req)),
+            _ => (format!("{}/chat/completions", ctx.base_url), build_body(req)),
         };
         let record = |api: Api, effort: Option<ThinkingLevel>| {
             let span = tracing::Span::current();
@@ -339,10 +350,8 @@ async fn run(ctx: &CallCtx, mut req: Request, mut api: Api, tx: mpsc::Sender<Ass
         }
         let status = resp.status();
         let retry_after = resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(retry_after);
-        // Preserve HTTP classification even if reading the error body fails/times out.
-        let text = tokio::time::timeout(ctx.stream_idle_timeout, resp.text()).await.ok().and_then(Result::ok).unwrap_or_default();
-        let safe_text = if ctx.key.expose().is_empty() { text.clone() } else { text.replace(ctx.key.expose(), "[redacted]") };
-        let err_msg = redact(&format!("OpenAI HTTP {status} ({} API): {safe_text}", api.as_str()));
+        let text = error_body(resp, ctx.stream_idle_timeout).await;
+        let err_msg = ctx.key.redact(&format!("OpenAI HTTP {status} ({} API): {text}", api.as_str()));
         if req.raw_effort || status != reqwest::StatusCode::BAD_REQUEST || retries >= 2 {
             record(api, req.reasoning);
             return Err(CallError::http(err_msg, status, retry_after));
@@ -391,27 +400,24 @@ async fn run(ctx: &CallCtx, mut req: Request, mut api: Api, tx: mpsc::Sender<Ass
     };
     msg.api = Some(api);
     if let Some(error) = &mut msg.error_message {
-        *error = redact(&if ctx.key.expose().is_empty() { error.clone() } else { error.replace(ctx.key.expose(), "[redacted]") });
+        *error = ctx.key.redact(error);
     }
     msg.reasoning_effort = req.reasoning;
     Ok(msg)
 }
 
-/// 按行切 SSE，只取 `data: ` 行。按字节切分 LF，避免多字节 UTF-8 字符跨 chunk 被截断。
-pub(crate) fn drain_sse_lines(buf: &mut Vec<u8>) -> Vec<String> {
-    let mut out = vec![];
-    while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
-        let line = String::from_utf8_lossy(&buf[..pos]).trim_end_matches('\r').to_string();
-        buf.drain(..=pos);
-        if let Some(d) = line.strip_prefix("data:") {
-            out.push(d.trim_start().to_string());
-        }
-    }
-    out
-}
-
-pub(crate) fn idle_timeout_error(timeout: Duration) -> String {
-    format!("stream idle timeout after {}s", timeout.as_secs_f64())
+/// 200 响应里的流内错误（两种 API 共用）。服务端故障和限流与同类 HTTP 状态（5xx / 429）一样是瞬时的；
+/// 其它（请求被拒、额度耗尽、上下文溢出…）重发也不会成功。
+pub(crate) fn stream_error(error: &Value, reason: String) -> CallError {
+    let is_any = |names: [&str; 2]| names.iter().any(|name| error["code"] == *name || error["type"] == *name);
+    let (transient, kind) = if is_any(["server_error", "server_is_overloaded"]) {
+        (true, "overloaded")
+    } else if is_any(["rate_limit_exceeded", "slow_down"]) {
+        (true, "rate_limit")
+    } else {
+        (false, "other")
+    };
+    CallError { transient, kind, ..CallError::from(redact(&reason)) }
 }
 
 /// Failures keep the usage chunk if it already arrived (billed even though the attempt is discarded or fails).
@@ -419,70 +425,58 @@ async fn parse_chat(resp: reqwest::Response, model: &str, tx: &mpsc::Sender<Assi
     let mut msg = AssistantMessage::empty(model);
     match parse_chat_into(resp, &mut msg, tx, idle_timeout).await {
         Ok(()) => Ok(msg),
-        Err(error) => Err(CallError::from(error).with_usage(&msg.usage)),
+        Err(error) => Err(error.with_usage(&msg.usage)),
     }
 }
 
-async fn parse_chat_into(resp: reqwest::Response, msg: &mut AssistantMessage, tx: &mpsc::Sender<AssistantEvent>, idle_timeout: Duration) -> Result<(), String> {
+async fn parse_chat_into(resp: reqwest::Response, msg: &mut AssistantMessage, tx: &mpsc::Sender<AssistantEvent>, idle_timeout: Duration) -> Result<(), CallError> {
     let _ = tx.send(AssistantEvent::Start).await;
     let mut text = String::new();
     let mut calls: BTreeMap<u64, PartialCall> = BTreeMap::new();
     let mut finish: Option<String> = None;
-    let mut buf: Vec<u8> = Vec::new();
-    let mut bytes = resp.bytes_stream();
-    'stream: while let Some(chunk) = tokio::time::timeout(idle_timeout, bytes.next()).await.map_err(|_| idle_timeout_error(idle_timeout))? {
-        let chunk = chunk.map_err(|_| "stream body read error".to_string())?;
-        crate::retry::record_bytes(chunk.len());
-        buf.extend_from_slice(&chunk);
-        // 按字节切分 LF，避免多字节 UTF-8 字符跨 chunk 被截断
-        while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
-            let line = String::from_utf8_lossy(&buf[..pos]).trim_end_matches('\r').to_string();
-            buf.drain(..=pos);
-            let Some(data) = line.strip_prefix("data: ") else {
-                continue;
-            };
-            if data == "[DONE]" {
-                break 'stream;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(data) else {
-                continue;
-            };
-            if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
-                return Err(redact(&format!("OpenAI stream error: {e}")));
-            }
-            if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
-                msg.usage.apply_openai_chat(u);
-            }
-            let Some(choice) = v["choices"].get(0) else {
-                continue;
-            };
-            if let Some(f) = choice["finish_reason"].as_str() {
-                finish = Some(f.to_string());
-            }
-            let delta = &choice["delta"];
-            if let Some(t) = delta["content"].as_str() {
-                text.push_str(t);
-                let _ = tx.send(AssistantEvent::TextDelta { content_index: 0, delta: t.to_string() }).await;
-            }
-            if let Some(tcs) = delta["tool_calls"].as_array() {
-                for tc in tcs {
-                    let idx = tc["index"].as_u64().unwrap_or(0);
-                    let entry = calls.entry(idx).or_default();
-                    let is_new = entry.id.is_empty() && entry.name.is_empty();
-                    if let Some(id) = tc["id"].as_str() {
-                        entry.id = id.to_string();
-                    }
-                    if let Some(n) = tc["function"]["name"].as_str() {
-                        entry.name.push_str(n);
-                    }
-                    // 每个工具调用只发一次 toolcall_start（名称可能分片到达）
-                    if is_new {
-                        let _ = tx.send(AssistantEvent::ToolcallStart { content_index: idx as usize + 1, id: entry.id.clone(), tool_name: entry.name.clone() }).await;
-                    }
-                    if let Some(a) = tc["function"]["arguments"].as_str() {
-                        entry.args.push_str(a);
-                        let _ = tx.send(AssistantEvent::ToolcallDelta { content_index: idx as usize + 1, delta: a.to_string() }).await;
-                    }
+    let mut events = SseReader::new(resp, idle_timeout);
+    while let Some(data) = events.next().await? {
+        if data == "[DONE]" {
+            break;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&data) else {
+            continue;
+        };
+        if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
+            return Err(stream_error(e, format!("OpenAI stream error: {e}")));
+        }
+        if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
+            msg.usage.apply_openai_chat(u);
+        }
+        let Some(choice) = v["choices"].get(0) else {
+            continue;
+        };
+        if let Some(f) = choice["finish_reason"].as_str() {
+            finish = Some(f.to_string());
+        }
+        let delta = &choice["delta"];
+        if let Some(t) = delta["content"].as_str() {
+            text.push_str(t);
+            let _ = tx.send(AssistantEvent::TextDelta { content_index: 0, delta: t.to_string() }).await;
+        }
+        if let Some(tcs) = delta["tool_calls"].as_array() {
+            for tc in tcs {
+                let idx = tc["index"].as_u64().unwrap_or(0);
+                let entry = calls.entry(idx).or_default();
+                let is_new = entry.id.is_empty() && entry.name.is_empty();
+                if let Some(id) = tc["id"].as_str() {
+                    entry.id = id.to_string();
+                }
+                if let Some(n) = tc["function"]["name"].as_str() {
+                    entry.name.push_str(n);
+                }
+                // 每个工具调用只发一次 toolcall_start（名称可能分片到达）
+                if is_new {
+                    let _ = tx.send(AssistantEvent::ToolcallStart { content_index: idx as usize + 1, id: entry.id.clone(), tool_name: entry.name.clone() }).await;
+                }
+                if let Some(a) = tc["function"]["arguments"].as_str() {
+                    entry.args.push_str(a);
+                    let _ = tx.send(AssistantEvent::ToolcallDelta { content_index: idx as usize + 1, delta: a.to_string() }).await;
                 }
             }
         }
@@ -525,6 +519,7 @@ pub fn redact(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::StreamExt;
 
     async fn assert_idle_timeout(api: Api) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

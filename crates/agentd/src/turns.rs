@@ -1,9 +1,10 @@
 //! 回合预算（maxTurns）的服务侧接入：会话级调整 / 停止、HTTP `POST /v1/sessions/{id}/turns`、
-//! 最终结果字段（turnsUsed / maxTurns / stopReason / canContinue）、异步任务的 `task.turn_budget_*` webhook 转发，
+//! 最终结果字段（turnsUsed / maxTurns / stopReason / canContinue）、`task.turn_budget_*` webhook 的内容，
 //! 以及 CLI `sub-bot turns`。只有调用方（主 agent）能调整预算；模型没有任何延长回合的工具。
 use crate::{
     config::Client,
-    hub::{Hub, SessionHandle, WebhookQueue},
+    http::error,
+    hub::{Hub, SessionHandle},
 };
 use agent_core::{Adjusted, AgentEvent, NothingPending, TurnBudgetChangedBy, TurnBudgetView, TurnChange, TurnPause};
 use axum::{
@@ -121,10 +122,6 @@ pub fn continue_hint(error: &str, session_id: &str) -> String {
     format!("{error}; continue by sending another prompt with sessionId {session_id}")
 }
 
-fn error(status: StatusCode, message: impl std::fmt::Display) -> Response {
-    (status, Json(json!({"error": message.to_string()}))).into_response()
-}
-
 /// `POST /v1/sessions/{id}/turns`：200 响应 `{sessionId, maxTurns, previous, turnsUsed, running, paused}`；
 /// 非法请求体 ⇒ 400；会话不存在 / 非 owner ⇒ 404；stop 但没有暂停 ⇒ 409。
 pub async fn post(State(hub): State<Arc<Hub>>, Extension(c): Extension<Arc<Client>>, Path(id): Path<String>, crate::http::ApiJson(body): crate::http::ApiJson<TurnsBody>) -> Response {
@@ -166,27 +163,8 @@ pub fn payload(task_id: Option<&str>, session_id: &str, event: &AgentEvent) -> O
     Some((name, v))
 }
 
-/// 异步任务：把 turn_budget_low / turn_budget_exhausted 投递给订阅了对应事件的 webhook，直到会话 settled。
-pub fn forward_to_webhooks(task_id: String, session: Arc<SessionHandle>, mut rx: tokio::sync::broadcast::Receiver<AgentEvent>, queues: Vec<(Vec<&'static str>, WebhookQueue)>) {
-    tokio::spawn(async move {
-        loop {
-            match rx.recv().await {
-                Ok(AgentEvent::AgentSettled { .. }) => break,
-                Ok(event) => {
-                    if let Some((name, data)) = payload(Some(&task_id), &session.id, &event) {
-                        for (wanted, queue) in &queues {
-                            if wanted.contains(&name) {
-                                let _ = queue.send((name, data.clone()));
-                            }
-                        }
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => session.report_lag(n),
-                Err(_) => break,
-            }
-        }
-    });
-}
+/// `sub-bot turns` 等服务端响应的时限。比服务端自己的文件系统时限（30s）长，会话文件卡住时能看到它返回的错误。
+const RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// `sub-bot turns <sessionId> (--set N | --add N | --stop)`：连接参数同 `ask`。
 #[derive(clap::Args)]
@@ -220,7 +198,9 @@ impl Turns {
 pub async fn run(args: &Turns, data_dir: std::path::PathBuf) -> anyhow::Result<()> {
     let sid = uuid::Uuid::parse_str(&args.session_id).map_err(|_| anyhow::anyhow!("invalid session id '{}' (expected a UUID)", args.session_id))?;
     let client = args.conn.client(data_dir)?;
-    let response = client.post_turns(&sid.to_string(), &args.body()).await?;
+    let response = tokio::time::timeout(RESPONSE_TIMEOUT, client.post_turns(&sid.to_string(), &args.body()))
+        .await
+        .map_err(|_| anyhow::anyhow!("server did not respond within {} seconds; the change may still take effect", RESPONSE_TIMEOUT.as_secs()))??;
     println!("{response}");
     Ok(())
 }

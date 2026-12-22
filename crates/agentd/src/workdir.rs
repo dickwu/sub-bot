@@ -64,6 +64,8 @@ impl ResolvedCwd {
 }
 
 fn canonical_dir(path: &Path) -> io::Result<PathBuf> {
+    #[cfg(test)]
+    hang::wait(path);
     let path = fs::canonicalize(path)?;
     if !fs::metadata(&path)?.is_dir() {
         return Err(io::ErrorKind::NotADirectory.into());
@@ -97,23 +99,34 @@ pub(crate) fn cli_cwd(path: &Path) -> Result<PathBuf, CwdError> {
     Ok(base.join(path))
 }
 
+/// The location a request depends on, as written. Only identifies paths that may hang:
+/// it does not touch the filesystem, so it is not the resolved cwd.
+pub(crate) fn requested_path(profile: &Profile, requested: Option<&Path>) -> PathBuf {
+    let root = profile.workspace_roots.first().cloned().unwrap_or_default();
+    match requested {
+        Some(path) => root.join(path),
+        None => root,
+    }
+}
+
 /// Relative requests use the first usable workspace root. CLI callers first make
 /// their paths absolute to use the launching process's cwd instead.
 pub(crate) fn resolve_cwd(name: &str, profile: &Profile, requested: Option<&Path>) -> Result<ResolvedCwd, CwdError> {
     if let Some(path) = requested {
         check_nonempty(path)?;
     }
-    let roots: Vec<_> = profile.workspace_roots.iter().filter_map(|r| canonical_dir(r).ok()).collect();
-    let base = || roots.first().ok_or_else(|| CwdError::NoBase(name.to_owned()));
+    // Lazy: a root that hangs must not affect requests that an earlier root already satisfies.
+    let mut roots = profile.workspace_roots.iter().filter_map(|r| canonical_dir(r).ok()).peekable();
+    let mut base = || roots.peek().cloned().ok_or_else(|| CwdError::NoBase(name.to_owned()));
     let cwd = match requested {
-        None => base()?.clone(),
+        None => base()?,
         Some(path) if path.is_absolute() => canonical_dir(path).map_err(cwd_io_error)?,
         Some(path) => canonical_dir(&base()?.join(path)).map_err(cwd_io_error)?,
     };
     if cwd.to_str().is_none() {
         return Err(CwdError::Invalid("cwd must be representable as UTF-8"));
     }
-    if let Some(root) = roots.into_iter().find(|root| cwd.starts_with(root)) {
+    if let Some(root) = roots.find(|root| cwd.starts_with(root)) {
         return Ok(ResolvedCwd { cwd, session_root: root, decision: "workspace_root" });
     }
     let decision = if profile.allows_any_workspace() {
@@ -124,6 +137,59 @@ pub(crate) fn resolve_cwd(name: &str, profile: &Profile, requested: Option<&Path
         return Err(CwdError::Denied(name.to_owned()));
     };
     Ok(ResolvedCwd { session_root: cwd.clone(), cwd, decision })
+}
+
+/// Makes resolving one directory block the way a TCC-restricted or offline volume does.
+#[cfg(test)]
+pub(crate) mod hang {
+    use crate::hung_fs_tests::GIVE_UP;
+    use std::{
+        path::{Path, PathBuf},
+        sync::{Condvar, Mutex},
+        time::Duration,
+    };
+
+    struct Entry {
+        path: PathBuf,
+        waiting: usize,
+    }
+
+    static HUNG: Mutex<Vec<Entry>> = Mutex::new(vec![]);
+    static RELEASED: Condvar = Condvar::new();
+
+    pub(crate) struct Hang(PathBuf);
+
+    impl Hang {
+        pub(crate) fn on(path: &Path) -> Self {
+            HUNG.lock().unwrap().push(Entry { path: path.to_owned(), waiting: 0 });
+            Self(path.to_owned())
+        }
+
+        /// Resolves once some thread is stuck on the path.
+        pub(crate) async fn entered(&self) {
+            let stuck = async {
+                while !HUNG.lock().unwrap().iter().any(|e| e.path == self.0 && e.waiting > 0) {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            };
+            tokio::time::timeout(GIVE_UP, stuck).await.expect("nothing tried to resolve the hung path");
+        }
+    }
+
+    impl Drop for Hang {
+        fn drop(&mut self) {
+            HUNG.lock().unwrap().retain(|e| e.path != self.0);
+            RELEASED.notify_all();
+        }
+    }
+
+    pub(super) fn wait(path: &Path) {
+        let mut hung = HUNG.lock().unwrap();
+        let Some(entry) = hung.iter_mut().find(|e| e.path == path) else { return };
+        entry.waiting += 1;
+        // Stuck calls eventually return, so a regression fails the test instead of hanging it.
+        drop(RELEASED.wait_timeout_while(hung, GIVE_UP, |hung| hung.iter().any(|e| e.path == path)));
+    }
 }
 
 #[cfg(test)]
@@ -158,6 +224,22 @@ mod tests {
         assert_eq!(resolve_cwd("p", &p, Some(&other)).unwrap().session_root, other);
         p.workspace_roots = vec![sub.clone(), workspace];
         assert_eq!(resolve_cwd("p", &p, Some(&sub)).unwrap().session_root, sub);
+    }
+
+    /// A volume that stopped responding must only affect requests that depend on it.
+    #[test]
+    fn later_roots_are_not_touched_once_an_earlier_one_matches() {
+        let dir = TempDir::new();
+        let (first, hung) = (mkdir(&dir, "first/sub").parent().unwrap().to_owned(), mkdir(&dir, "hung"));
+        let mut p = profile(vec![dir.0.join("missing"), first.clone(), hung.clone()]);
+        p.allowed_workspace_roots = vec![hung.clone()];
+        let _hang = hang::Hang::on(&hung);
+        let started = std::time::Instant::now();
+        for (request, cwd) in [(None, first.clone()), (Some(Path::new("sub")), first.join("sub")), (Some(first.as_path()), first.clone())] {
+            let pair = resolve_cwd("p", &p, request).unwrap();
+            assert_eq!((pair.cwd, &pair.session_root), (cwd, &first));
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "resolved an unrelated root");
     }
 
     #[test]

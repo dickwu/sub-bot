@@ -1,7 +1,7 @@
 //! Shared transient retry policy.
 //!
 //! A transient failure (connect/request error, body read error, idle timeout, headers timeout, premature EOF,
-//! HTTP 408/429/5xx, Anthropic in-stream overloaded/api/rate-limit errors) is replayed with exponential backoff
+//! HTTP 408/429/5xx, server faults and rate limits reported inside the stream) is replayed with exponential backoff
 //! plus jitter (max 30s, `Retry-After` as a floor). Replay is safe even after tool-call events were streamed:
 //! tools only run after the final `Done`, and every consumer discards the partial message on `Retry`.
 use crate::types::{AssistantEvent, AssistantMessage, Usage};
@@ -23,6 +23,19 @@ pub(crate) struct CallError {
     pub kind: &'static str,
     /// Usage the provider reported before the attempt failed (e.g. Anthropic `message_start` input tokens).
     pub usage: Option<Usage>,
+    /// Why the connection failed (reset, timed out, TLS …). Only logged: clients and alert rules match on `reason`.
+    pub cause: Option<String>,
+}
+
+/// `error` and everything below it, outermost first; reqwest's own message leaves out the actual reason.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut chain = error.to_string();
+    let mut source = error.source();
+    while let Some(error) = source {
+        chain = format!("{chain}: {error}");
+        source = error.source();
+    }
+    crate::openai::redact(&chain)
 }
 
 impl CallError {
@@ -36,12 +49,24 @@ impl CallError {
 
     pub(crate) fn transport(error: reqwest::Error) -> Self {
         let kind = if error.is_body() || error.is_decode() { "stream_error" } else { "connect" };
-        Self { transient: error.is_connect() || error.is_timeout() || error.is_request() || error.is_body(), reason: crate::openai::redact(&error.to_string()), retry_after: None, kind, usage: None }
+        Self {
+            transient: error.is_connect() || error.is_timeout() || error.is_request() || error.is_body(),
+            reason: crate::openai::redact(&error.to_string()),
+            retry_after: None,
+            kind,
+            usage: None,
+            cause: Some(error_chain(&error)),
+        }
+    }
+
+    /// The connection failed while the response body was being streamed.
+    pub(crate) fn body(error: reqwest::Error) -> Self {
+        Self { cause: Some(error_chain(&error)), ..Self::from("stream body read error") }
     }
 
     /// Non-2xx HTTP response: only 408 / 429 / 5xx are transient; other 4xx are never retried.
     pub(crate) fn http(reason: String, status: reqwest::StatusCode, retry_after: Option<Duration>) -> Self {
-        Self { reason, transient: matches!(status.as_u16(), 408 | 429 | 500..=599), retry_after, kind: "http_status", usage: None }
+        Self { reason, transient: matches!(status.as_u16(), 408 | 429 | 500..=599), retry_after, kind: "http_status", usage: None, cause: None }
     }
 }
 
@@ -67,7 +92,13 @@ pub(crate) fn classify_reason(reason: &str) -> Option<&'static str> {
 impl From<String> for CallError {
     fn from(reason: String) -> Self {
         let kind = classify_reason(&reason);
-        Self { transient: kind.is_some(), kind: kind.unwrap_or("other"), reason, retry_after: None, usage: None }
+        Self { transient: kind.is_some(), kind: kind.unwrap_or("other"), reason, retry_after: None, usage: None, cause: None }
+    }
+}
+
+impl From<&str> for CallError {
+    fn from(reason: &str) -> Self {
+        reason.to_string().into()
     }
 }
 
@@ -189,6 +220,7 @@ where
                     discarded_input_tokens = error.usage.as_ref().map_or(0, |u| u.input),
                     discarded_output_tokens = error.usage.as_ref().map_or(0, |u| u.output),
                     reason = %error.reason,
+                    cause = error.cause,
                     "retrying transient LLM failure; discarding partial message"
                 );
                 let event = AssistantEvent::Retry { attempt: retry + 1, reason: error.reason, max_retries, delay_ms, kind: error.kind.into(), discarded_tool_calls: tool_calls, usage: error.usage };
@@ -210,6 +242,7 @@ where
                         bytes_received = bytes,
                         secs_since_last_byte = idle_secs,
                         reason = %error.reason,
+                        cause = error.cause,
                         "LLM retries exhausted"
                     );
                 }

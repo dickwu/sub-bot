@@ -5,8 +5,7 @@
 //! - 系统提示放 `instructions`；`reasoning.effort`；`store: false`（不在 OpenAI 侧保存会话）；
 //! - 流事件：`response.output_text.delta`、`response.output_item.added/done`、
 //!   `response.function_call_arguments.delta`、`response.completed/incomplete/failed`、`error`。
-use crate::{provider::Request, retry::CallError, types::*};
-use futures::StreamExt;
+use crate::{openai::stream_error, provider::Request, retry::CallError, sse::SseReader, types::*};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use tokio::sync::mpsc;
@@ -108,7 +107,7 @@ impl StreamState {
         1 + self.calls.len()
     }
 
-    pub(crate) fn on_event(&mut self, v: &Value, out: &mut Vec<AssistantEvent>) -> Result<(), String> {
+    pub(crate) fn on_event(&mut self, v: &Value, out: &mut Vec<AssistantEvent>) -> Result<(), CallError> {
         let ty = v["type"].as_str().unwrap_or("");
         let oi = v["output_index"].as_u64().unwrap_or(0);
         match ty {
@@ -177,11 +176,13 @@ impl StreamState {
                 // A failed response may still report (billed) usage.
                 self.read_usage(&v["response"]["usage"]);
                 let e = &v["response"]["error"];
-                return Err(format!("OpenAI responses failed: {}", e["message"].as_str().map(str::to_string).unwrap_or_else(|| e.to_string())));
+                return Err(stream_error(e, format!("OpenAI responses failed: {}", e["message"].as_str().map(str::to_string).unwrap_or_else(|| e.to_string()))));
             }
             "error" => {
-                let m = v["message"].as_str().or(v["error"]["message"].as_str()).map(str::to_string).unwrap_or_else(|| v.to_string());
-                return Err(format!("OpenAI responses stream error: {m}"));
+                // 字段直接在事件上，或（部分服务端）嵌套在 `error` 对象里
+                let e = v.get("error").filter(|e| e.is_object()).unwrap_or(v);
+                let m = v["message"].as_str().or(e["message"].as_str()).map(str::to_string).unwrap_or_else(|| v.to_string());
+                return Err(stream_error(e, format!("OpenAI responses stream error: {m}")));
             }
             _ => {}
         }
@@ -235,33 +236,25 @@ pub(crate) async fn parse_stream(resp: reqwest::Response, model: &str, tx: &mpsc
             let usage = st.usage().clone();
             st.finish().map_err(|error| CallError::from(error).with_usage(&usage))
         }
-        Err(error) => Err(CallError::from(error).with_usage(st.usage())),
+        Err(error) => Err(error.with_usage(st.usage())),
     }
 }
 
-async fn read_stream(resp: reqwest::Response, tx: &mpsc::Sender<AssistantEvent>, idle_timeout: std::time::Duration, st: &mut StreamState) -> Result<(), String> {
+async fn read_stream(resp: reqwest::Response, tx: &mpsc::Sender<AssistantEvent>, idle_timeout: std::time::Duration, st: &mut StreamState) -> Result<(), CallError> {
     let _ = tx.send(AssistantEvent::Start).await;
-    let mut buf: Vec<u8> = Vec::new();
-    let mut bytes = resp.bytes_stream();
+    let mut events = SseReader::new(resp, idle_timeout);
     let mut out = vec![];
-    while let Some(chunk) = tokio::time::timeout(idle_timeout, bytes.next()).await.map_err(|_| crate::openai::idle_timeout_error(idle_timeout))? {
-        let chunk = chunk.map_err(|_| "stream body read error".to_string())?;
-        crate::retry::record_bytes(chunk.len());
-        buf.extend_from_slice(&chunk);
-        for data in crate::openai::drain_sse_lines(&mut buf) {
-            if data == "[DONE]" {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(&data) else {
-                continue;
-            };
-            st.on_event(&v, &mut out).map_err(|e| crate::openai::redact(&e))?;
-            for ev in out.drain(..) {
-                let _ = tx.send(ev).await;
-            }
-            if st.completed {
-                return Ok(());
-            }
+    while let Some(data) = events.next().await? {
+        // 不是 JSON 的行（如 `[DONE]`）没有意义
+        let Ok(v) = serde_json::from_str::<Value>(&data) else {
+            continue;
+        };
+        st.on_event(&v, &mut out)?;
+        for ev in out.drain(..) {
+            let _ = tx.send(ev).await;
+        }
+        if st.completed {
+            break;
         }
     }
     Ok(())
@@ -329,7 +322,7 @@ mod tests {
         let mut out = vec![];
         for e in events {
             if let Err(e) = st.on_event(e, &mut out) {
-                return (out, Err(e));
+                return (out, Err(e.reason));
             }
         }
         (out, st.finish())
@@ -381,13 +374,5 @@ mod tests {
         assert!(r.unwrap_err().contains("bad thing"));
         let (_, r) = feed(&[json!({"type": "response.output_text.delta", "delta": "cut"})]);
         assert!(r.unwrap_err().contains("without response.completed"));
-    }
-
-    #[test]
-    fn sse_lines_handle_split_utf8() {
-        let mut buf = "event: response.output_text.delta\ndata: {\"delta\":\"你".as_bytes().to_vec();
-        assert!(crate::openai::drain_sse_lines(&mut buf).is_empty());
-        buf.extend_from_slice("好\"}\r\n\n".as_bytes());
-        assert_eq!(crate::openai::drain_sse_lines(&mut buf), vec!["{\"delta\":\"你好\"}".to_string()]);
     }
 }

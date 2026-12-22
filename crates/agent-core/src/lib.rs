@@ -4,10 +4,12 @@
 //! - `agent_loop`：双层循环（对应 `agent-loop.ts::runLoop`）
 //! - `agent`：带状态的 Agent，含 steer/follow-up 队列与 abort（对应 `agent.ts`）
 //! - `approval`：工具调用审批闸门（执行前 allow / ask / deny，ask 时等待调用方决定）
+//! - `blocking`：阻塞文件系统操作的统一出口（移出 async worker、限时、限制卡住的线程数）
 //! - `turn_budget`：回合预算（maxTurns 运行期调整、达到上限时 stop / summarize / ask）
 pub mod agent;
 pub mod agent_loop;
 pub mod approval;
+pub mod blocking;
 pub mod event;
 pub mod tool;
 pub mod turn_budget;

@@ -243,6 +243,16 @@ fn open_append(path: &Path) -> std::io::Result<fs::File> {
     options.open(path)
 }
 
+/// 在文件末尾追加一整行（`line` 含换行）。只用一次 write：分两次写时，并发写同一文件的另一方可能插在中间。
+/// 失败时截回原来的长度：磁盘写满时可能只写进半行，下一行和它粘在一起，整个文件就再也无法解析。
+pub fn append_line(file: &mut fs::File, line: &[u8]) -> std::io::Result<()> {
+    let len = file.metadata()?.len();
+    file.write_all(line).map_err(|error| match file.set_len(len) {
+        Ok(()) => error,
+        Err(e) => std::io::Error::new(error.kind(), format!("{error}; an incomplete line may remain at byte {len}: {e}")),
+    })
+}
+
 /// 会话目录里的一个文件（只看文件名，不解析内容）。
 #[derive(Debug, Clone)]
 pub struct SessionFile {
@@ -401,8 +411,9 @@ impl Session {
     }
 
     fn append_raw(&mut self, e: Entry) -> Result<()> {
-        let mut f = open_append(&self.path)?;
-        writeln!(f, "{}", serde_json::to_string(&e)?)?;
+        let mut line = serde_json::to_vec(&e)?;
+        line.push(b'\n');
+        append_line(&mut open_append(&self.path)?, &line)?;
         if e.in_tree() {
             self.leaf = Some(e.id().to_string());
         }
@@ -574,6 +585,65 @@ mod tests {
         assert_eq!(s.active_messages().len(), 2);
         let re = Session::open(&s.path).unwrap();
         assert_eq!(re.active_messages(), s.active_messages());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 两个进程（或两个 handle）同时追加同一个文件时，每一行都必须完整，否则会话再也不能恢复。
+    #[test]
+    fn concurrent_appends_never_interleave_lines() {
+        let dir = temp_dir("append");
+        let path = Session::create(&dir, "p").unwrap().path;
+        let writers: Vec<_> = (0..4)
+            .map(|_| {
+                let mut session = Session::open(&path).unwrap();
+                std::thread::spawn(move || {
+                    for _ in 0..200 {
+                        session.append_message(Message::user_text("x".repeat(500))).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert_eq!(Session::read(&path).unwrap().entries().len(), 1 + 4 * 200);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 半行截不掉时（例如磁盘已经断开），错误里要说明文件可能已经损坏。只读打开的文件既写不进去，也截不短。
+    #[test]
+    fn a_partial_line_that_cannot_be_removed_is_reported() {
+        let dir = temp_dir("readonly");
+        let mut file = fs::File::open(Session::create(&dir, "p").unwrap().path).unwrap();
+        let cause = file.write_all(b"line\n").unwrap_err();
+        let error = append_line(&mut file, b"line\n").unwrap_err();
+        assert_eq!(error.kind(), cause.kind());
+        assert!(error.to_string().contains("incomplete line"), "{error}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 磁盘写满时一次 write 可能只写进半行。用文件大小上限模拟；它对整个进程生效，所以在子进程里跑。
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_append_leaves_no_partial_line() {
+        const CHILD: &str = "SUB_BOT_TEST_LIMITED_DIR";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let mut session = Session::create(Path::new(&dir), "p").unwrap();
+            session.append_message(Message::user_text("x".repeat(1 << 20))).unwrap_err();
+            let next = Message::user_text("next");
+            session.append_message(next.clone()).unwrap();
+            assert_eq!(Session::read(&session.path).unwrap().active_messages(), [next]);
+            return;
+        }
+        let dir = temp_dir("limited");
+        let child = std::process::Command::new("sh")
+            .args(["-c", "trap '' XFSZ; ulimit -f 64; exec \"$0\" --exact tests::a_failed_append_leaves_no_partial_line"])
+            .arg(std::env::current_exe().unwrap())
+            .env(CHILD, &dir)
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && output.contains("1 passed"), "{output}");
         fs::remove_dir_all(dir).unwrap();
     }
 

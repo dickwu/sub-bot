@@ -35,6 +35,18 @@ pub(crate) struct Script {
     summaries: AtomicUsize,
 }
 
+/// 重新打开刚刚释放的数据目录。flock 跟随打开的文件描述：并行测试里别的线程 fork 的子进程在 exec 之前会暂时
+/// 持有它的副本（CI 上可复现），所以被占用时重试，最多 15 秒。
+pub(crate) fn reopen<T>(open: impl Fn() -> anyhow::Result<T>) -> T {
+    for _ in 0..1500 {
+        match open() {
+            Err(e) if e.is::<crate::store::DataDirLocked>() => std::thread::sleep(Duration::from_millis(10)),
+            opened => return opened.unwrap(),
+        }
+    }
+    panic!("the data directory is still locked");
+}
+
 pub(crate) fn is_summary(req: &Request) -> bool {
     req.system_prompt.as_deref() == Some(cp::SUMMARIZATION_SYSTEM_PROMPT)
 }
@@ -174,11 +186,19 @@ async fn collect(rx: &mut tokio::sync::broadcast::Receiver<AgentEvent>) -> Vec<A
     .expect("settled")
 }
 
+/// 提交一次要执行很久的工具调用，并等它开始执行。
+pub(crate) async fn start_long_tool(h: &Arc<SessionHandle>) {
+    let mut events = h.subscribe();
+    h.submit(r#"/tool bash {"command":"sleep 30"}"#.into(), None);
+    let started = async { while !matches!(events.recv().await.unwrap(), AgentEvent::ToolExecutionStart { .. }) {} };
+    tokio::time::timeout(Duration::from_secs(10), started).await.expect("the tool did not start");
+}
+
 fn compactions(events: &[AgentEvent]) -> Vec<Value> {
     events.iter().filter(|e| matches!(e, AgentEvent::Compaction { .. })).map(|e| serde_json::to_value(e).unwrap()).collect()
 }
 
-async fn request(app: &Router, method: &str, path: &str, token: &str, body: Option<Value>) -> (StatusCode, Value) {
+pub(crate) async fn request(app: &Router, method: &str, path: &str, token: &str, body: Option<Value>) -> (StatusCode, Value) {
     let req = HttpRequest::builder().method(method).uri(path).header("content-type", "application/json").header("authorization", format!("Bearer {token}"));
     let response = app.clone().oneshot(req.body(body.map(|b| Body::from(b.to_string())).unwrap_or_else(Body::empty)).unwrap()).await.unwrap();
     let status = response.status();
@@ -191,7 +211,7 @@ fn long(word: &str) -> String {
     format!("{word} {}", "lorem ipsum ".repeat(60))
 }
 
-fn client(hub: &Hub, name: &str) -> Client {
+pub(crate) fn client(hub: &Hub, name: &str) -> Client {
     hub.config.clients.iter().find(|c| c.name == name).unwrap().clone()
 }
 
@@ -366,7 +386,7 @@ async fn cwd_legacy_sessions_derive_and_pin_root() {
     fs::write(&v1.path, format!("{header}\n")).unwrap();
     let (hub, _) = hub(&dir, |cfg| cfg.profiles.get_mut("default").unwrap().workspace_roots = vec![workspace.clone()]);
     let me = client(&hub, "default");
-    let rows = hub.list_sessions(&me, 10).await;
+    let rows = hub.list_sessions(&me, 10).await.unwrap();
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|r| r["sessionRoot"].is_null()));
     for (original, expected_cwd) in [(only_cwd, sub), (v1, workspace.clone())] {
@@ -382,7 +402,7 @@ async fn cwd_legacy_sessions_derive_and_pin_root() {
                 if !in_memory {
                     hub.remove(&me, &h.id);
                 }
-                let rows = hub.list_sessions(&me, 10).await;
+                let rows = hub.list_sessions(&me, 10).await.unwrap();
                 let row = rows.iter().find(|r| r["sessionId"] == h.id).unwrap();
                 assert_eq!((row["inMemory"].clone(), row["sessionRoot"].clone()), (json!(in_memory), json!(workspace)));
             }
@@ -649,14 +669,12 @@ async fn prompts_submitted_during_manual_compaction_run_afterwards() {
     let h = hub.create_session(&client(&hub, "default"), SessionRequest::default()).unwrap();
     prompt(&h, "one").await;
     prompt(&h, "two").await;
-    let guard = h.agent.try_exclusive().unwrap();
+    let guard = h.pause().unwrap();
     assert!(h.agent.is_running());
     assert!(matches!(h.compact(None).await, Err(crate::sessions::CompactError::Busy)));
     assert_eq!(h.submit("queued".into(), None), agent_core::Disposition::QueuedFollowUp);
     let mut rx = h.subscribe();
-    for (m, mode) in guard.release() {
-        h.submit_message(m, Some(mode));
-    }
+    h.resume(guard);
     collect(&mut rx).await;
     assert_eq!(first_text(script.main_requests().last().unwrap().messages.last()), "queued");
 }
@@ -1044,4 +1062,49 @@ async fn http_validates_and_reports_llm_stream_settings() {
     let (_, profiles) = request(&app, "GET", "/v1/profiles", "test-token", None).await;
     let default = profiles["profiles"].as_array().unwrap().iter().find(|p| p["name"] == "default").unwrap().clone();
     assert_eq!((default["streamIdleTimeoutSecs"].clone(), default["llmMaxRetries"].clone()), (json!(2400), json!(3)));
+}
+
+/// 删除（保留文件）返回之后，客户端可能马上继续用这个会话。那时旧的 run 必须已经写完最后的消息，
+/// 否则恢复出来的会话和它交错写同一个文件，一次工具调用会得到两个结果。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_a_running_session_waits_for_its_last_messages() {
+    let dir = TempDir::new();
+    let (hub, _) = hub(&dir, |_| {});
+    let owner = client(&hub, "default");
+    let h = hub.create_session(&owner, SessionRequest::default()).unwrap();
+    start_long_tool(&h).await;
+    hub.delete_session(&owner, &h.id, false).await.unwrap().expect("the session exists");
+    assert!(!h.agent.is_running(), "the old run may still write to the file");
+    assert_eq!(Session::read(&h.hooks.path().unwrap()).unwrap().active_messages(), h.agent.messages().await);
+}
+
+/// 创建、对话、立即删除是脚本最常见的用法：这样的会话不能在上报器里永久留下订阅。删除时正在手动压缩、还有消息排队也一样。
+#[tokio::test]
+async fn deleting_a_session_right_after_its_run_ends_its_issue_subscription() {
+    use crate::{config::ResolvedTarget, issues::IssueScope, webhook::WebhookTarget};
+    for compacting in [false, true] {
+        let dir = TempDir::new();
+        let (hub, _) = hub(&dir, |cfg| {
+            cfg.alerts.dedup_window_secs = 0;
+            let target = WebhookTarget { url: "http://127.0.0.1:9/hook".into(), secret: None };
+            cfg.clients[0].resolved_webhooks = vec![ResolvedTarget { target, events: Some(vec!["issues".into()]), min_severity: None }];
+        });
+        let owner = client(&hub, "default");
+        let h = hub.create_session(&owner, SessionRequest::default()).unwrap();
+        prompt(&h, "hi").await;
+        let compaction = compacting.then(|| (h.clone(), h.pause().unwrap()));
+        if compacting {
+            h.submit("queued".into(), None);
+        }
+        let scope = IssueScope { client: Some(owner.name.clone()), session_id: Some(h.id.clone()), ..Default::default() };
+        assert_eq!(hub.issues.subscription_targets(&scope).len(), 1);
+        let id = h.id.clone();
+        drop(h);
+        hub.delete_session(&owner, &id, false).await.unwrap().expect("the session exists");
+        if let Some((h, compaction)) = compaction {
+            h.resume(compaction);
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(hub.issues.subscription_targets(&scope).len(), 0, "compacting={compacting}");
+    }
 }

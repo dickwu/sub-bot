@@ -459,7 +459,8 @@ mod tests {
         assert!(matches!(&stripped[2], Message::Assistant(a) if a.tool_calls()[0].id == "c1" && a.stop_reason == StopReason::ToolUse));
         assert!(matches!(&stripped[3], Message::ToolResult(r) if r.tool_call_id == "c1"));
         // 用户消息、工具结果原样返回
-        assert_eq!(strip_thinking(user("x")), Some(user("x")));
+        let question = user("x");
+        assert_eq!(strip_thinking(question.clone()), Some(question));
     }
 
     #[test]

@@ -1,6 +1,11 @@
 # Changelog
 
-## [Unreleased]
+## [0.14.5] - 2026-12-22
+
+Added
+
+- Top-level timeout config keys in `sub-bot.json` (all optional, must be `>= 1`): `fsTimeoutSecs` (default `30`, blocking filesystem operations for file tools and session/task/usage/issue persistence), `searchTimeoutSecs` (default `300`, `grep` / `find` search limit), and `tcpKeepaliveTimeoutSecs` (default `90`, outbound HTTP TCP keepalive / Linux `TCP_USER_TIMEOUT`).
+- OpenAI in-stream rate limits (`rate_limit_exceeded`, `slow_down`) and in-stream quota errors (`insufficient_quota`) now preserve their error codes on the Responses API and trigger account failover (switching to the next eligible account and cooling down the rate-limited one), matching HTTP 429 behavior while keeping single-account retry behavior intact.
 
 Fixed
 
@@ -27,6 +32,7 @@ Changed
 
 - `configuration selected` is logged at DEBUG for `ask`, `turns`, `usage` and `pricing`; other commands still log it at INFO.
 - LLM retry logs carry the redacted underlying error as `cause`.
+- Dependencies: `rmcp` 3.17.0, `rustix` 1.1.7 (`cargo update`).
 - Less work per model call: the context is copied once instead of three times, and the OpenAI request is no longer copied for every retry. Webhook deliveries reuse connections, an idle daemon no longer wakes up every 25 ms, and listing sessions no longer copies every conversation.
 
 ## [0.14.4] - 2026-12-21

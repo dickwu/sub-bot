@@ -181,7 +181,12 @@ impl Provider for FailoverProvider {
                             }
                             AssistantEvent::Error { message }
                         }
-                        ev @ (AssistantEvent::Start | AssistantEvent::Retry { .. } | AssistantEvent::Done { .. } | AssistantEvent::Error { .. }) => ev,
+                        ev @ AssistantEvent::Retry { .. } => {
+                            // 内层重试已通知下游丢弃上一轮部分内容
+                            content = false;
+                            ev
+                        }
+                        ev @ (AssistantEvent::Start | AssistantEvent::Done { .. } | AssistantEvent::Error { .. }) => ev,
                         ev => {
                             content = true;
                             ev
@@ -367,9 +372,121 @@ mod tests {
     fn classes_and_labels() {
         assert_eq!(failover_class(QUOTA), Some("quota"));
         assert_eq!(failover_class(r#"Anthropic stream error: {"type":"rate_limit_error","message":"busy"}"#), Some("rate_limit"));
+        assert_eq!(failover_class(r#"OpenAI stream error: {"code":"rate_limit_exceeded","message":"busy"}"#), Some("rate_limit"));
+        assert_eq!(failover_class(r#"OpenAI stream error: {"code":"slow_down","message":"busy"}"#), Some("rate_limit"));
+        assert_eq!(failover_class("OpenAI responses failed (rate_limit_exceeded): Try again"), Some("rate_limit"));
+        assert_eq!(failover_class("OpenAI responses stream error (slow_down): Too fast"), Some("rate_limit"));
+        assert_eq!(failover_class("OpenAI responses failed (insufficient_quota): Billing limit"), Some("quota"));
         assert_eq!(failover_class("OpenAI HTTP 500"), None);
         assert_eq!(AccountKey::new("openai", "work").label(), "openai/work");
         assert_eq!(AccountKey::from("anthropic"), AccountKey::new("anthropic", "default"));
         assert_eq!(parse_failover("Anthropic HTTP 529: overloaded"), None);
+    }
+
+    /// 本地 mock OpenAI SSE 服务器：按顺序回复每个请求。
+    async fn mock_sse_server(responses: Vec<String>) -> (String, tokio::task::JoinHandle<usize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut served = 0usize;
+            for body in responses {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let mut buf = vec![0u8; 8192];
+                let _ = socket.read(&mut buf).await;
+                let resp = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}");
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+                served += 1;
+            }
+            served
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    fn openai_slot(account: &str, base_url: &str) -> AccountSlot {
+        let provider = agent_ai::openai::OpenAiProvider::new(agent_ai::Secret::new("test-key"), Some(base_url.to_string()));
+        AccountSlot { key: AccountKey::new("openai", account), provider: Arc::new(provider) }
+    }
+
+    #[tokio::test]
+    async fn openai_in_stream_rate_limit_switches_account_for_chat_and_responses() {
+        let chat_rl = "data: {\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Rate limit reached\"}}\n\n";
+        let chat_ok = "data: {\"choices\":[{\"delta\":{\"content\":\"from-backup\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let resp_rl = "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Try again\"}}}\n\n";
+        let resp_slow = "data: {\"type\":\"error\",\"code\":\"slow_down\",\"message\":\"Too fast\"}\n\n";
+        let resp_ok =
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"from-backup\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+
+        for (api, main_body, backup_body) in [(agent_ai::Api::Chat, chat_rl, chat_ok), (agent_ai::Api::Responses, resp_rl, resp_ok), (agent_ai::Api::Responses, resp_slow, resp_ok)] {
+            let (main_url, main_srv) = mock_sse_server(vec![main_body.into()]).await;
+            let (backup_url, backup_srv) = mock_sse_server(vec![backup_body.into(), backup_body.into()]).await;
+            let cooldowns = Arc::new(Cooldowns::default());
+            let p = FailoverProvider::new(vec![openai_slot("work", &main_url), openai_slot("backup", &backup_url)], cooldowns.clone(), Duration::from_secs(60));
+            let mut r = req();
+            r.api = api;
+            r.llm_max_retries = Some(0);
+            let events: Vec<_> = tokio::time::timeout(Duration::from_secs(5), p.stream(r.clone(), CancellationToken::new()).collect()).await.unwrap();
+            assert_eq!(last(&events).account.as_deref(), Some("backup"), "{api:?}");
+            assert_eq!(last(&events).text(), "from-backup", "{api:?}");
+            assert!(events.iter().any(|e| matches!(e, AssistantEvent::Retry { reason, .. } if reason == "account failover: work -> backup (rate_limit)")), "{api:?}: {events:?}");
+            assert!(cooldowns.is_cooling(&AccountKey::new("openai", "work"), Instant::now()), "{api:?}");
+            // 冷却期内直接走 backup
+            let events2: Vec<_> = tokio::time::timeout(Duration::from_secs(5), p.stream(r, CancellationToken::new()).collect()).await.unwrap();
+            assert_eq!(last(&events2).account.as_deref(), Some("backup"), "{api:?}");
+            assert_eq!(main_srv.await.unwrap(), 1);
+            assert_eq!(backup_srv.await.unwrap(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_in_stream_rate_limit_single_account_retries_and_errors_cleanly() {
+        let resp_rl = "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Try again\"}}}\n\n";
+        let resp_ok =
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"retried-ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+
+        // 单账号重试一次后成功
+        let (url, srv) = mock_sse_server(vec![resp_rl.into(), resp_ok.into()]).await;
+        let provider = agent_ai::openai::OpenAiProvider::new(agent_ai::Secret::new("test-key"), Some(url.clone()));
+        let p = FailoverProvider::new(vec![AccountSlot { key: AccountKey::new("openai", "only"), provider: Arc::new(provider) }], Default::default(), Duration::from_secs(60));
+        let mut r = req();
+        r.api = agent_ai::Api::Responses;
+        r.llm_max_retries = Some(1);
+        let events: Vec<_> = tokio::time::timeout(Duration::from_secs(10), p.stream(r.clone(), CancellationToken::new()).collect()).await.unwrap();
+        assert_eq!(last(&events).account.as_deref(), Some("only"));
+        assert_eq!(last(&events).text(), "retried-ok");
+        assert_eq!(srv.await.unwrap(), 2);
+
+        // 单账号且无重试机会：直接返回带账号标记的错误
+        let (url2, srv2) = mock_sse_server(vec![resp_rl.into()]).await;
+        let p2 = FailoverProvider::new(vec![openai_slot("only", &url2)], Default::default(), Duration::from_secs(60));
+        r.llm_max_retries = Some(0);
+        let events2: Vec<_> = tokio::time::timeout(Duration::from_secs(5), p2.stream(r, CancellationToken::new()).collect()).await.unwrap();
+        let m = last(&events2);
+        assert_eq!((m.account.as_deref(), m.stop_reason), (Some("only"), StopReason::Error));
+        assert!(m.error_message.as_deref().unwrap_or("").contains("rate_limit_exceeded"));
+        assert_eq!(srv2.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn openai_in_stream_rate_limit_after_inner_retry_still_switches_account() {
+        // 第 1 次尝试流出部分内容后遇到流内限流，内层发 Retry 丢弃部分内容；第 2 次尝试在内容前就限流 ⇒ 允许切号
+        let partial_then_rl = "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"discarded\"}\n\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Try again\"}}}\n\n";
+        let rl_only = "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Still limited\"}}}\n\n";
+        let ok = "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"backup-ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+
+        let (main_url, main_srv) = mock_sse_server(vec![partial_then_rl.into(), rl_only.into()]).await;
+        let (backup_url, backup_srv) = mock_sse_server(vec![ok.into()]).await;
+        let main_provider = agent_ai::openai::OpenAiProvider::new(agent_ai::Secret::new("test-key"), Some(main_url.clone()));
+        let main_slot = AccountSlot { key: AccountKey::new("openai", "work"), provider: Arc::new(main_provider) };
+        let p = FailoverProvider::new(vec![main_slot, openai_slot("backup", &backup_url)], Default::default(), Duration::from_secs(60));
+        let mut r = req();
+        r.api = agent_ai::Api::Responses;
+        r.llm_max_retries = Some(1);
+        let events: Vec<_> = tokio::time::timeout(Duration::from_secs(10), p.stream(r, CancellationToken::new()).collect()).await.unwrap();
+        assert_eq!(last(&events).account.as_deref(), Some("backup"));
+        assert_eq!(last(&events).text(), "backup-ok");
+        assert_eq!(main_srv.await.unwrap(), 2);
+        assert_eq!(backup_srv.await.unwrap(), 1);
     }
 }

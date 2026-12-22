@@ -251,10 +251,17 @@ impl Reporter {
     pub fn noop() -> Arc<Self> {
         Arc::new(Self::build(&AlertsConfig::default(), None, vec![], RetryPolicy::default(), true))
     }
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(cfg: &AlertsConfig, log_dir: Option<PathBuf>, secrets: Vec<String>) -> Arc<Self> {
-        Self::with_policy(cfg, log_dir, secrets, RetryPolicy::default())
+        Self::with_log_limit(cfg, log_dir, secrets, FS_TIMEOUT)
     }
-    fn build(cfg: &AlertsConfig, log_dir: Option<PathBuf>, mut secrets: Vec<String>, policy: RetryPolicy, disabled: bool) -> Self {
+    pub fn with_log_limit(cfg: &AlertsConfig, log_dir: Option<PathBuf>, secrets: Vec<String>, log_limit: Duration) -> Arc<Self> {
+        Self::with_policy_and_limit(cfg, log_dir, secrets, RetryPolicy::default(), log_limit)
+    }
+    fn build(cfg: &AlertsConfig, log_dir: Option<PathBuf>, secrets: Vec<String>, policy: RetryPolicy, disabled: bool) -> Self {
+        Self::build_with_limit(cfg, log_dir, secrets, policy, disabled, FS_TIMEOUT)
+    }
+    fn build_with_limit(cfg: &AlertsConfig, log_dir: Option<PathBuf>, mut secrets: Vec<String>, policy: RetryPolicy, disabled: bool, log_limit: Duration) -> Self {
         secrets.extend(cfg.resolved.iter().filter_map(|t| t.target.secret.clone()));
         Self {
             store: Mutex::new(None),
@@ -265,7 +272,7 @@ impl Reporter {
             alerts: cfg.resolved.clone(),
             secrets: Mutex::new(secrets),
             log_path: log_dir.map(|p| p.join("issues.log")),
-            log_limit: FS_TIMEOUT,
+            log_limit,
             io_errors: AtomicU64::new(0),
             inflight: AtomicUsize::new(0),
             flushing: AtomicBool::new(false),
@@ -275,8 +282,12 @@ impl Reporter {
             disabled,
         }
     }
+    #[cfg_attr(not(test), allow(dead_code))]
     fn with_policy(cfg: &AlertsConfig, log_dir: Option<PathBuf>, secrets: Vec<String>, policy: RetryPolicy) -> Arc<Self> {
-        let r = Arc::new(Self::build(cfg, log_dir, secrets, policy, false));
+        Self::with_policy_and_limit(cfg, log_dir, secrets, policy, FS_TIMEOUT)
+    }
+    fn with_policy_and_limit(cfg: &AlertsConfig, log_dir: Option<PathBuf>, secrets: Vec<String>, policy: RetryPolicy, log_limit: Duration) -> Arc<Self> {
+        let r = Arc::new(Self::build_with_limit(cfg, log_dir, secrets, policy, false, log_limit));
         if let Some(path) = &r.log_path {
             if path.parent().is_some_and(|p| std::fs::create_dir_all(p).is_err()) || std::fs::OpenOptions::new().create(true).append(true).open(path).is_err() {
                 r.io_errors.fetch_add(1, Ordering::Relaxed);

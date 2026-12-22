@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agent-ai"
-version = "0.14.4"
+version = "0.14.5"
 dependencies = [
  "axum",
  "chrono",
@@ -28,7 +28,7 @@ dependencies = [
 
 [[package]]
 name = "agent-core"
-version = "0.14.4"
+version = "0.14.5"
 dependencies = [
  "agent-ai",
  "anyhow",
@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "agent-session"
-version = "0.14.4"
+version = "0.14.5"
 dependencies = [
  "agent-ai",
  "anyhow",
@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "agent-tools"
-version = "0.14.4"
+version = "0.14.5"
 dependencies = [
  "agent-ai",
  "agent-core",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "agentd"
-version = "0.14.4"
+version = "0.14.5"
 dependencies = [
  "agent-ai",
  "agent-core",
@@ -1512,9 +1512,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp"
-version = "3.16.0"
+version = "3.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0bd0df65c02a8f9ea22a93879a9dffb1636f1ec5fb248b932067c1f2d7e7e50"
+checksum = "7c873a454021a27fbfcb2f04c63f8d1fae9998d3f0b3eff277795ed78794ffcf"
 dependencies = [
  "async-trait",
  "base64",
@@ -1558,15 +1558,15 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.6"
+version = "1.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
 dependencies = [
  "bitflags",
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

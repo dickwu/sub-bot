@@ -470,6 +470,15 @@ pub struct Config {
     /// /v1/chat 非流式等待上限（秒）。
     #[serde(default = "default_chat_timeout_secs")]
     pub chat_timeout_secs: u64,
+    /// 单次阻塞文件系统操作超时（秒，>= 1，默认 30）：用于文件工具、会话/任务/用量/告警落盘。
+    #[serde(default = "default_fs_timeout_secs")]
+    pub fs_timeout_secs: u64,
+    /// `grep` / `find` 搜索超时（秒，>= 1，默认 300）。
+    #[serde(default = "default_search_timeout_secs")]
+    pub search_timeout_secs: u64,
+    /// 出站 HTTP 连接 TCP keepalive / `TCP_USER_TIMEOUT` 断连判定超时（秒，>= 1，默认 90）。
+    #[serde(default = "default_tcp_keepalive_timeout_secs")]
+    pub tcp_keepalive_timeout_secs: u64,
     #[serde(default = "default_model")]
     pub default_model: String,
     /// 所有 profile 的默认推理强度（profile 自己的 reasoningEffort 优先）
@@ -649,6 +658,15 @@ fn default_chat_timeout_secs() -> u64 {
 }
 pub(crate) fn default_keychain_timeout_secs() -> u64 {
     agent_ai::keychain::DEFAULT_TIMEOUT_SECS
+}
+pub(crate) fn default_fs_timeout_secs() -> u64 {
+    agent_core::blocking::FS_TIMEOUT.as_secs()
+}
+pub(crate) fn default_search_timeout_secs() -> u64 {
+    agent_tools::builtin::search::SEARCH_TIMEOUT.as_secs()
+}
+pub(crate) fn default_tcp_keepalive_timeout_secs() -> u64 {
+    agent_ai::http::DEFAULT_KEEPALIVE_TIMEOUT_SECS
 }
 
 fn default_model() -> String {
@@ -841,6 +859,9 @@ impl Config {
     pub fn validate(&self) -> anyhow::Result<()> {
         self.socket_mode()?;
         anyhow::ensure!(self.keychain_timeout_secs >= 1, ConfigRule("keychainTimeoutSecs must be >= 1"));
+        anyhow::ensure!(self.fs_timeout_secs >= 1, ConfigRule("fsTimeoutSecs must be >= 1"));
+        anyhow::ensure!(self.search_timeout_secs >= 1, ConfigRule("searchTimeoutSecs must be >= 1"));
+        anyhow::ensure!(self.tcp_keepalive_timeout_secs >= 1, ConfigRule("tcpKeepaliveTimeoutSecs must be >= 1"));
         check_stream_idle_timeout("streamIdleTimeoutSecs", self.stream_idle_timeout_secs)?;
         for id in self.default_provider.iter().chain(self.providers.keys()).chain(self.profiles.values().filter_map(|p| p.provider.as_ref())) {
             validate_provider(id)?;
@@ -1107,6 +1128,9 @@ impl Config {
             llm_max_retries: default_llm_max_retries(),
             keychain_timeout_secs: default_keychain_timeout_secs(),
             chat_timeout_secs: default_chat_timeout_secs(),
+            fs_timeout_secs: default_fs_timeout_secs(),
+            search_timeout_secs: default_search_timeout_secs(),
+            tcp_keepalive_timeout_secs: default_tcp_keepalive_timeout_secs(),
             default_model: model,
             default_reasoning_effort: None,
             default_api: Default::default(),
@@ -1694,6 +1718,15 @@ mod tests {
         assert_eq!(custom.stream_idle_timeout_secs, 42);
         assert_eq!(custom.chat_timeout_secs, 17);
         assert_eq!(custom.profiles["p"].run_timeout_secs, Some(3));
+        assert_eq!((cfg.fs_timeout_secs, cfg.search_timeout_secs, cfg.tcp_keepalive_timeout_secs), (30, 300, 90));
+        let custom_timeouts: Config = serde_json::from_str(r#"{"fsTimeoutSecs":12,"searchTimeoutSecs":45,"tcpKeepaliveTimeoutSecs":60,"profiles":{"p":{"workspaceRoots":["."]}}}"#).unwrap();
+        custom_timeouts.validate().unwrap();
+        assert_eq!((custom_timeouts.fs_timeout_secs, custom_timeouts.search_timeout_secs, custom_timeouts.tcp_keepalive_timeout_secs), (12, 45, 60));
+        for key in ["fsTimeoutSecs", "searchTimeoutSecs", "tcpKeepaliveTimeoutSecs"] {
+            let bad: Config = serde_json::from_str(&format!(r#"{{"{key}":0,"profiles":{{"p":{{"workspaceRoots":["."]}}}}}}"#)).unwrap();
+            let err = bad.validate().unwrap_err().to_string();
+            assert!(err.contains(key), "{key}: {err}");
+        }
         let se = &cfg.profiles["p"].shell_env;
         assert_eq!(se.mode, agent_tools::EnvMode::Allowlist);
         assert_eq!(se.allow, vec!["CARGO_*".to_string()]);

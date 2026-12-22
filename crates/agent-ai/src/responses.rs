@@ -176,13 +176,12 @@ impl StreamState {
                 // A failed response may still report (billed) usage.
                 self.read_usage(&v["response"]["usage"]);
                 let e = &v["response"]["error"];
-                return Err(stream_error(e, format!("OpenAI responses failed: {}", e["message"].as_str().map(str::to_string).unwrap_or_else(|| e.to_string()))));
+                return Err(stream_error(e, format_responses_error("OpenAI responses failed", e, None)));
             }
             "error" => {
                 // 字段直接在事件上，或（部分服务端）嵌套在 `error` 对象里
                 let e = v.get("error").filter(|e| e.is_object()).unwrap_or(v);
-                let m = v["message"].as_str().or(e["message"].as_str()).map(str::to_string).unwrap_or_else(|| v.to_string());
-                return Err(stream_error(e, format!("OpenAI responses stream error: {m}")));
+                return Err(stream_error(e, format_responses_error("OpenAI responses stream error", e, Some(v))));
             }
             _ => {}
         }
@@ -237,6 +236,17 @@ pub(crate) async fn parse_stream(resp: reqwest::Response, model: &str, tx: &mpsc
             st.finish().map_err(|error| CallError::from(error).with_usage(&usage))
         }
         Err(error) => Err(error.with_usage(st.usage())),
+    }
+}
+
+/// 保留错误 code/type（如 `rate_limit_exceeded` / `slow_down` / `insufficient_quota`），供上游分类与账号 failover 识别。
+fn format_responses_error(prefix: &str, e: &Value, outer: Option<&Value>) -> String {
+    let msg = outer.and_then(|v| v["message"].as_str()).or(e["message"].as_str());
+    let code = e["code"].as_str().or_else(|| e["type"].as_str().filter(|t| *t != "error"));
+    match (code.filter(|c| !c.is_empty()), msg) {
+        (Some(code), Some(m)) if !m.contains(code) => format!("{prefix} ({code}): {m}"),
+        (_, Some(m)) => format!("{prefix}: {m}"),
+        (_, None) => format!("{prefix}: {}", outer.unwrap_or(e)),
     }
 }
 
@@ -374,5 +384,15 @@ mod tests {
         assert!(r.unwrap_err().contains("bad thing"));
         let (_, r) = feed(&[json!({"type": "response.output_text.delta", "delta": "cut"})]);
         assert!(r.unwrap_err().contains("without response.completed"));
+    }
+
+    #[test]
+    fn error_events_preserve_code_for_rate_limit_and_quota() {
+        let (_, err) = feed(&[json!({"type": "response.failed", "response": {"status": "failed", "error": {"code": "rate_limit_exceeded", "message": "Try again later"}}})]);
+        assert_eq!(err.unwrap_err(), "OpenAI responses failed (rate_limit_exceeded): Try again later");
+        let (_, err) = feed(&[json!({"type": "error", "code": "slow_down", "message": "Too fast"})]);
+        assert_eq!(err.unwrap_err(), "OpenAI responses stream error (slow_down): Too fast");
+        let (_, err) = feed(&[json!({"type": "response.failed", "response": {"status": "failed", "error": {"code": "insufficient_quota", "message": "Quota exceeded"}}})]);
+        assert_eq!(err.unwrap_err(), "OpenAI responses failed (insufficient_quota): Quota exceeded");
     }
 }

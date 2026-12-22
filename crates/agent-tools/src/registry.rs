@@ -5,7 +5,7 @@ use crate::builtin::{
     search::{FindTool, GrepTool},
 };
 use agent_core::AgentTool;
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
 /// 风险等级，用于权限审查与文档（profile 显式列出才会启用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -19,12 +19,28 @@ pub enum Risk {
 }
 
 /// 构造工具时所需的会话级上下文。`cwd` 是文件工具的相对路径基准，也是 bash 的启动目录，不是沙箱。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ToolContext {
     pub cwd: PathBuf,
     pub http_allow_hosts: Vec<String>,
     /// bash 子进程的环境变量策略
     pub shell_env: crate::ShellEnv,
+    /// 单次文件工具阻塞操作超时（默认 `agent_core::blocking::FS_TIMEOUT` = 30s）
+    pub fs_timeout: Duration,
+    /// `grep` / `find` 搜索超时（默认 `SEARCH_TIMEOUT` = 300s）
+    pub search_timeout: Duration,
+}
+
+impl Default for ToolContext {
+    fn default() -> Self {
+        Self {
+            cwd: PathBuf::new(),
+            http_allow_hosts: Vec::new(),
+            shell_env: crate::ShellEnv::default(),
+            fs_timeout: agent_core::blocking::FS_TIMEOUT,
+            search_timeout: crate::builtin::search::SEARCH_TIMEOUT,
+        }
+    }
 }
 
 /// 默认启用的编码工具（pi 的默认是 read/bash/edit/write，见 agent-session.ts 中的 defaultTools；
@@ -48,13 +64,13 @@ impl ToolRegistry {
     pub fn with_builtins() -> Self {
         let mut r = Self::default();
         // 核心：pi coding-agent 内置工具
-        r.register("read", Risk::ReadFs, |c| Some(Arc::new(ReadTool { root: c.cwd.clone() })));
-        r.register("ls", Risk::ReadFs, |c| Some(Arc::new(LsTool { root: c.cwd.clone() })));
-        r.register("grep", Risk::ReadFs, |c| Some(Arc::new(GrepTool { root: c.cwd.clone() })));
-        r.register("find", Risk::ReadFs, |c| Some(Arc::new(FindTool { root: c.cwd.clone() })));
-        r.register("edit", Risk::WriteFs, |c| Some(Arc::new(EditTool { root: c.cwd.clone() })));
-        r.register("write", Risk::WriteFs, |c| Some(Arc::new(WriteTool { root: c.cwd.clone() })));
-        r.register("bash", Risk::Exec, |c| Some(Arc::new(BashTool { root: c.cwd.clone(), env: c.shell_env.clone() })));
+        r.register("read", Risk::ReadFs, |c| Some(Arc::new(ReadTool { root: c.cwd.clone(), timeout: c.fs_timeout })));
+        r.register("ls", Risk::ReadFs, |c| Some(Arc::new(LsTool { root: c.cwd.clone(), timeout: c.fs_timeout })));
+        r.register("grep", Risk::ReadFs, |c| Some(Arc::new(GrepTool { root: c.cwd.clone(), timeout: c.search_timeout })));
+        r.register("find", Risk::ReadFs, |c| Some(Arc::new(FindTool { root: c.cwd.clone(), timeout: c.search_timeout })));
+        r.register("edit", Risk::WriteFs, |c| Some(Arc::new(EditTool { root: c.cwd.clone(), timeout: c.fs_timeout })));
+        r.register("write", Risk::WriteFs, |c| Some(Arc::new(WriteTool { root: c.cwd.clone(), timeout: c.fs_timeout })));
+        r.register("bash", Risk::Exec, |c| Some(Arc::new(BashTool { root: c.cwd.clone(), env: c.shell_env.clone(), timeout: c.fs_timeout })));
         // 可选辅助
         r.register("clock", Risk::Safe, |_| Some(Arc::new(ClockTool)));
         r.register("http_fetch", Risk::Network, |c| {

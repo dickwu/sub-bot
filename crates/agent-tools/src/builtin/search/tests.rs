@@ -22,17 +22,17 @@ fn text(r: &ToolResult) -> String {
 }
 
 async fn grep(dir: &tempfile::TempDir, args: Value) -> String {
-    let r = run(&GrepTool { root: dir.path().to_owned() }, args).await.unwrap();
+    let r = run(&GrepTool { root: dir.path().to_owned(), timeout: SEARCH_TIMEOUT }, args).await.unwrap();
     assert!(!r.is_error);
     text(&r)
 }
 
 async fn grep_err(dir: &tempfile::TempDir, args: Value) -> String {
-    run(&GrepTool { root: dir.path().to_owned() }, args).await.unwrap_err().to_string()
+    run(&GrepTool { root: dir.path().to_owned(), timeout: SEARCH_TIMEOUT }, args).await.unwrap_err().to_string()
 }
 
 async fn find(dir: &tempfile::TempDir, args: Value) -> String {
-    let r = run(&FindTool { root: dir.path().to_owned() }, args).await.unwrap();
+    let r = run(&FindTool { root: dir.path().to_owned(), timeout: SEARCH_TIMEOUT }, args).await.unwrap();
     assert!(!r.is_error);
     text(&r)
 }
@@ -128,7 +128,7 @@ async fn grep_max_count_limit_and_output_modes() {
     assert!(out.starts_with("many.txt\n[truncated (limit 1): showing 1 of 2 files"), "{out}");
     let e = grep_err(&dir, json!({"pattern": "x", "outputMode": "lines"})).await;
     assert!(e.contains("invalid outputMode"), "{e}");
-    let r = run(&GrepTool { root: dir.path().to_owned() }, json!({"pattern": "x", "limit": 3})).await.unwrap();
+    let r = run(&GrepTool { root: dir.path().to_owned(), timeout: SEARCH_TIMEOUT }, json!({"pattern": "x", "limit": 3})).await.unwrap();
     assert_eq!((r.details["matches"].as_u64(), r.details["truncated"].as_bool(), r.details["filesSearched"].as_u64()), (Some(15), Some(true), Some(2)));
 }
 
@@ -171,9 +171,9 @@ async fn grep_and_find_respect_cancellation() {
     let dir = ws(&[("a.txt", b"x\n")]);
     let cancel = CancellationToken::new();
     cancel.cancel();
-    let e = GrepTool { root: dir.path().to_owned() }.execute("1", json!({"pattern": "x"}), cancel.clone(), Arc::new(|_| {})).await.unwrap_err();
+    let e = GrepTool { root: dir.path().to_owned(), timeout: SEARCH_TIMEOUT }.execute("1", json!({"pattern": "x"}), cancel.clone(), Arc::new(|_| {})).await.unwrap_err();
     assert_eq!(e.to_string(), "grep aborted");
-    let e = FindTool { root: dir.path().to_owned() }.execute("1", json!({"pattern": "*"}), cancel, Arc::new(|_| {})).await.unwrap_err();
+    let e = FindTool { root: dir.path().to_owned(), timeout: SEARCH_TIMEOUT }.execute("1", json!({"pattern": "*"}), cancel, Arc::new(|_| {})).await.unwrap_err();
     assert_eq!(e.to_string(), "find aborted");
 }
 
@@ -200,7 +200,7 @@ async fn find_glob_type_depth_limit_and_dirs() {
     assert_eq!(find(&dir, json!({"pattern": "*/mod.rs", "path": "src"})).await, "src/lib/mod.rs\nsrc/mod/mod.rs");
     assert_eq!(find(&dir, json!({"pattern": "*.rs", "limit": 1})).await, "src/a.rs\n[truncated: showing 1 of 3 paths; narrow pattern/path/maxDepth or raise limit (max 5000)]");
     assert_eq!(find(&dir, json!({"pattern": "*.nothing"})).await, "No files found");
-    let tool = FindTool { root: dir.path().to_owned() };
+    let tool = FindTool { root: dir.path().to_owned(), timeout: SEARCH_TIMEOUT };
     assert!(run(&tool, json!({"pattern": "*", "path": "../"})).await.unwrap_err().to_string().contains("must be relative to the workspace root"));
     assert!(run(&tool, json!({"pattern": "*", "type": "socket"})).await.unwrap_err().to_string().contains("invalid type 'socket'"));
     assert!(run(&tool, json!({"pattern": "a[", "type": "any"})).await.unwrap_err().to_string().contains("invalid glob"));

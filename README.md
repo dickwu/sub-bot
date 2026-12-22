@@ -220,7 +220,7 @@ SSE / JSONL / RPC 消费者收到 `message_retry` 时必须丢弃当前未完成
 - CLI：`run` / `ask` / `rpc` 的 `--stream-idle-timeout-secs N`（新会话）；`serve --stream-idle-timeout-secs N` 覆盖配置里的全局值。
 - 请求级 `streamIdleTimeoutSecs` / `llmMaxRetries` 与 `maxTurns` 一样写进会话文件，恢复后的会话沿用创建时的值（`run --resume` / `rpc --resume` / `ask --session` 再传这两个参数会报错）。会话视图（`POST/GET /v1/sessions`）和 `GET /v1/profiles` 显示实际生效的 `streamIdleTimeoutSecs` / `llmMaxRetries`。
 - 其它上限：LLM 流式请求本身没有总超时（只有 30 秒连接超时、120 秒等响应头和空闲超时）。profile 的 `runTimeoutSecs` 比空闲超时短时，创建会话记 WARN。`/v1/chat` 的 `chatTimeoutSecs`（默认仍为 900 秒）限制的是**整次运行**，同步和 `async:true` 都受它约束（`stream:true` 不受）；长时间的编码任务请在请求里传更大的 `timeoutSecs`（不设上限）或调大 `chatTimeoutSecs`。`sub-bot ask --timeout` 默认仍为 3600 秒，可按需加大。
-- 连接保活：所有出站连接（LLM、MCP HTTP、工具、webhook、`ask`）开启 TCP keepalive：空闲 15 秒后开始探测，每 15 秒一次，连续 5 次无应答（共 90 秒）才判定连接已死。这避免 NAT / 防火墙静默断开长时间无输出的连接，短暂断网也不会中断正在思考的模型。Linux 上 `TCP_USER_TIMEOUT` 同样设为 90 秒（HTTP 库默认 30 秒，会抢先断开连接）。TLS ALPN 只协商 http/1.1，因此没有 HTTP/2 PING。
+- 连接保活与阻塞 I/O 超时：所有出站连接（LLM、MCP HTTP、工具、webhook、`ask`）开启 TCP keepalive（默认空闲 15 秒后每 15 秒探测一次，连续 5 次无应答共 90 秒，Linux `TCP_USER_TIMEOUT` 同步），可通过顶层配置 `tcpKeepaliveTimeoutSecs`（默认 `90`，`>= 1`）调整。阻塞文件系统操作（文件工具及会话/任务/用量/告警落盘）与 `grep`/`find` 搜索超时分别可通过顶层配置 `fsTimeoutSecs`（默认 `30`，`>= 1`）和 `searchTimeoutSecs`（默认 `300`，`>= 1`）调整。OpenAI 流内限流（`rate_limit_exceeded` / `slow_down`）与额度错误在重试用尽且未提交下游内容时会与 HTTP 429 一样触发多账号 failover。TLS ALPN 只协商 http/1.1，因此没有 HTTP/2 PING。
 
 `task.progress` 不发送空白助手文本（工具执行进度仍保留）。Webhook 的 `Retry-After` 同时支持秒和 HTTP-date，过去日期按 0 秒处理，最长等待 60 秒。
 

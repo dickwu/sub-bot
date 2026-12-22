@@ -33,7 +33,7 @@ const FIND_MAX_LIMIT: u64 = 5000;
 /// 读取失败（权限等）只汇总，最多附带几条示例。
 const MAX_PROBLEM_SAMPLES: usize = 3;
 /// 整次搜索的时限：容得下大仓库的冷缓存遍历，又不会让卡住的路径永久占住会话。
-const SEARCH_TIMEOUT: Duration = Duration::from_secs(300);
+pub const SEARCH_TIMEOUT: Duration = Duration::from_secs(300);
 
 // ---------- 参数解析 ----------
 
@@ -216,8 +216,8 @@ impl<T> Ranked<T> {
 
 /// 在阻塞线程上解析参数（含检查起始路径）并遍历；超时、中止或 future 被丢弃时，遍历经 token 尽快退出。
 /// 以 `<起始路径>/**` 登记：遍历卡在某个子路径上，不代表起始目录本身不可用。
-async fn search<T: Send + 'static>(tool: &str, tree: &Path, cancel: &CancellationToken, op: impl FnOnce(&CancellationToken) -> Result<T> + Send + 'static) -> Result<T> {
-    on_blocking_thread(&tree.join("**"), SEARCH_TIMEOUT, cancel, op).await.map_err(|e| if cancel.is_cancelled() { anyhow!("{tool} aborted") } else { e })
+async fn search<T: Send + 'static>(tool: &str, tree: &Path, limit: Duration, cancel: &CancellationToken, op: impl FnOnce(&CancellationToken) -> Result<T> + Send + 'static) -> Result<T> {
+    on_blocking_thread(&tree.join("**"), limit, cancel, op).await.map_err(|e| if cancel.is_cancelled() { anyhow!("{tool} aborted") } else { e })
 }
 
 // ---------- grep ----------
@@ -590,6 +590,7 @@ fn run_grep(root: &Path, o: &GrepOpts, cancel: &CancellationToken) -> Result<(St
 
 pub struct GrepTool {
     pub root: PathBuf,
+    pub timeout: Duration,
 }
 
 #[async_trait::async_trait]
@@ -627,7 +628,7 @@ impl AgentTool for GrepTool {
     async fn execute(&self, _id: &str, args: Value, cancel: CancellationToken, _u: UpdateSink) -> Result<ToolResult> {
         let root = normalized(&self.root);
         let tree = search_tree(&root, &args)?;
-        let (text, details) = search("grep", &tree, &cancel, move |token| {
+        let (text, details) = search("grep", &tree, self.timeout, &cancel, move |token| {
             let o = GrepOpts::parse(&root, &args)?;
             let span = tracing::debug_span!(
                 "grep",
@@ -768,6 +769,7 @@ fn run_find(root: &Path, o: &FindOpts, cancel: &CancellationToken) -> Result<(St
 
 pub struct FindTool {
     pub root: PathBuf,
+    pub timeout: Duration,
 }
 
 #[async_trait::async_trait]
@@ -793,7 +795,7 @@ impl AgentTool for FindTool {
     async fn execute(&self, _id: &str, args: Value, cancel: CancellationToken, _u: UpdateSink) -> Result<ToolResult> {
         let root = normalized(&self.root);
         let tree = search_tree(&root, &args)?;
-        let (text, details) = search("find", &tree, &cancel, move |token| {
+        let (text, details) = search("find", &tree, self.timeout, &cancel, move |token| {
             let o = FindOpts::parse(&root, &args)?;
             let span = tracing::debug_span!("find", pattern = %o.pattern, root = %o.path_arg, kind = ?o.kind, hidden = o.walk.hidden, no_ignore = o.walk.no_ignore, max_depth = ?o.walk.max_depth, limit = o.limit);
             span.in_scope(|| run_find(&root, &o, token))

@@ -5,18 +5,50 @@
 //! reqwest 以 `rustls-no-provider` 构建，没有进程级默认 crypto provider，因此不能直接用
 //! `reqwest::Client::new()` / `reqwest::Client::builder()`（构建时会 panic）。
 use std::{
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
     time::Duration,
 };
 
-/// 连接空闲多久后开始发送 TCP keepalive 探测（有的 NAT / 代理空闲 30s 就回收连接）。
-const KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
-/// 探测无应答时的重发间隔。
-const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
-/// 连续多少次探测无应答才判定连接已死：共 90s，短暂断网不会中断正在思考的模型。
-const KEEPALIVE_PROBES: u32 = 5;
+/// 默认 TCP keepalive 判定连接已死的总时长（秒）：15s 空闲后每 15s 探测一次，连续 5 次无应答共 90s。
+pub const DEFAULT_KEEPALIVE_TIMEOUT_SECS: u64 = 90;
 /// 读取错误响应体的上限。是否重试只看状态码，停住的错误响应体不应占用流空闲超时（默认 30 分钟）。
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(10);
+
+static KEEPALIVE_TIMEOUT_SECS: AtomicU64 = AtomicU64::new(DEFAULT_KEEPALIVE_TIMEOUT_SECS);
+
+/// 设置进程内所有新建出站 HTTP 客户端的 TCP keepalive / `TCP_USER_TIMEOUT` 超时（最小 1s）。
+pub fn set_keepalive_timeout(timeout: Duration) {
+    KEEPALIVE_TIMEOUT_SECS.store(timeout.as_secs().max(1), Ordering::Relaxed);
+}
+
+/// 当前进程默认的 TCP keepalive 超时。
+pub fn keepalive_timeout() -> Duration {
+    Duration::from_secs(KEEPALIVE_TIMEOUT_SECS.load(Ordering::Relaxed))
+}
+
+/// 将总超时拆分为 `(idle, interval, probes, user_timeout)`；默认 90s 对应 `(15s, 15s, 5, 90s)`。
+pub fn keepalive_params(timeout: Duration) -> (Duration, Duration, u32, Duration) {
+    let total = timeout.as_secs().max(1);
+    let (idle, interval, probes) = if total <= 2 {
+        (1, 1, 1)
+    } else if total < 30 {
+        let idle = (total / 3).max(1);
+        let rem = total - idle;
+        let probes = 2u32.min(rem as u32);
+        let interval = (rem / u64::from(probes)).max(1);
+        (idle, interval, probes)
+    } else {
+        let idle = 15u64;
+        let rem = total - idle;
+        let probes = rem.div_ceil(15).clamp(1, 5) as u32;
+        let interval = (rem / u64::from(probes)).max(1);
+        (idle, interval, probes)
+    };
+    (Duration::from_secs(idle), Duration::from_secs(interval), probes, Duration::from_secs(total))
+}
 
 /// 预配置的 rustls 客户端配置（只构建一次；`ClientConfig` 克隆很便宜，内部是 `Arc`）。
 fn tls_config() -> rustls::ClientConfig {
@@ -46,11 +78,19 @@ fn tls_config() -> rustls::ClientConfig {
 /// keepalive 让长时间无输出的连接（推理模型思考、MCP 工具执行、同步 `/v1/chat`）不被 NAT / 防火墙静默断开，也能发现死连接。
 /// 只协商 HTTP/1.1，因此没有 HTTP/2 PING。
 pub fn client_builder() -> reqwest::ClientBuilder {
-    let builder = reqwest::Client::builder().tls_backend_preconfigured(tls_config()).tcp_keepalive(KEEPALIVE_IDLE).tcp_keepalive_interval(KEEPALIVE_INTERVAL).tcp_keepalive_retries(KEEPALIVE_PROBES);
+    client_builder_with_keepalive(keepalive_timeout())
+}
+
+/// 使用指定 TCP keepalive 超时构建出站 HTTP 客户端。
+pub fn client_builder_with_keepalive(timeout: Duration) -> reqwest::ClientBuilder {
+    let (idle, interval, probes, user_timeout) = keepalive_params(timeout);
+    let builder = reqwest::Client::builder().tls_backend_preconfigured(tls_config()).tcp_keepalive(idle).tcp_keepalive_interval(interval).tcp_keepalive_retries(probes);
     // Linux 上只要设置了 TCP_USER_TIMEOUT，内核就用它代替探测次数；reqwest 默认 30s，
     // 即静默的连接丢一个探测包就被断开。这里与上面的 keepalive 总时长保持一致。
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
-    let builder = builder.tcp_user_timeout(KEEPALIVE_IDLE + KEEPALIVE_INTERVAL * KEEPALIVE_PROBES);
+    let builder = builder.tcp_user_timeout(user_timeout);
+    #[cfg(not(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))]
+    let _ = user_timeout;
     builder
 }
 
@@ -61,7 +101,12 @@ pub fn client() -> reqwest::Client {
 
 /// LLM provider 客户端：在 [`client_builder`] 基础上加 30s 连接超时。没有总超时：流的时长由空闲超时限制。
 pub fn llm_client_builder() -> reqwest::ClientBuilder {
-    client_builder().connect_timeout(Duration::from_secs(30))
+    llm_client_builder_with_keepalive(keepalive_timeout())
+}
+
+/// 使用指定 TCP keepalive 超时构建 LLM provider 客户端。
+pub fn llm_client_builder_with_keepalive(timeout: Duration) -> reqwest::ClientBuilder {
+    client_builder_with_keepalive(timeout).connect_timeout(Duration::from_secs(30))
 }
 
 /// 非 2xx 响应的内容；不能及时读完时为空（按状态码分类不受影响）。
@@ -144,5 +189,26 @@ mod tests {
         let body = client().get(format!("http://{address}/")).send().await.unwrap().text().await.unwrap();
         assert_eq!(body, "ok");
         server.await.unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn custom_keepalive_timeout_configures_socket_options() {
+        #[cfg(target_os = "macos")]
+        use libc::TCP_KEEPALIVE as TCP_IDLE;
+        #[cfg(target_os = "linux")]
+        use libc::TCP_KEEPIDLE as TCP_IDLE;
+        assert_eq!(keepalive_params(Duration::from_secs(90)), (Duration::from_secs(15), Duration::from_secs(15), 5, Duration::from_secs(90)));
+        assert_eq!(keepalive_params(Duration::from_secs(45)), (Duration::from_secs(15), Duration::from_secs(15), 2, Duration::from_secs(45)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let request = tokio::spawn(client_builder_with_keepalive(Duration::from_secs(45)).build().unwrap().get(format!("http://{address}/")).send());
+        let _connection = listener.accept().await.unwrap();
+        let fd = client_socket(address);
+        let tcp = |option| socket_option(fd, libc::IPPROTO_TCP, option);
+        assert_eq!((tcp(TCP_IDLE), tcp(libc::TCP_KEEPINTVL), tcp(libc::TCP_KEEPCNT)), (15, 15, 2));
+        #[cfg(target_os = "linux")]
+        assert_eq!(tcp(libc::TCP_USER_TIMEOUT), 45_000);
+        request.abort();
     }
 }

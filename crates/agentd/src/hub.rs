@@ -781,7 +781,7 @@ pub fn classify_llm_error(message: &str) -> (&'static str, Option<u16>) {
     });
     let kind = if matches!(status, Some(401 | 403)) || text.contains("invalid api key") || text.contains("authentication_error") || text.contains("permission_error") {
         "llm_auth"
-    } else if status == Some(429) || text.contains("rate_limit_error") {
+    } else if status == Some(429) || text.contains("rate_limit_error") || text.contains("rate_limit_exceeded") || text.contains("slow_down") {
         "llm_rate_limit"
     } else if text.contains("context length") || text.contains("context_length") || text.contains("prompt is too long") {
         "llm_context_overflow"
@@ -1128,7 +1128,9 @@ impl Hub {
             StoreMode::Persistent => crate::store::Store::open(&config.data_dir().join("state"), Duration::from_secs(config.task_ttl_secs))?,
         };
         let data_dir = config.data_dir();
-        let usage = Arc::new(crate::usage::Journal::for_data_dir(&data_dir));
+        let fs_timeout = Duration::from_secs(config.fs_timeout_secs);
+        let keepalive_timeout = Duration::from_secs(config.tcp_keepalive_timeout_secs);
+        let usage = Arc::new(crate::usage::Journal::for_data_dir_with_timeout(&data_dir, fs_timeout));
         let pricing = Arc::new(crate::usage::price_store::PriceStore::new(data_dir, &config.effective_pricing()));
         let pending = store.pending();
         issues.attach_store(&store);
@@ -1178,8 +1180,8 @@ impl Hub {
             session_dir,
             sessions: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
-            http: agent_ai::http::client(),
-            fs_timeout: agent_core::blocking::FS_TIMEOUT,
+            http: agent_ai::http::client_builder_with_keepalive(keepalive_timeout).build().expect("HTTP client setup failed"),
+            fs_timeout,
             #[cfg(test)]
             callback_timeout: None,
             models_cache: Default::default(),
@@ -1431,7 +1433,13 @@ impl Hub {
         let SessionTarget { model, explicit, key } = self.request_target(p, &profile_name, &req)?;
         let provider_id = key.provider.as_str();
         let account = key.account;
-        let ctx = ToolContext { cwd: cwd.clone(), http_allow_hosts: p.http_allow_hosts.clone(), shell_env: p.shell_env.clone() };
+        let ctx = ToolContext {
+            cwd: cwd.clone(),
+            http_allow_hosts: p.http_allow_hosts.clone(),
+            shell_env: p.shell_env.clone(),
+            fs_timeout: self.fs_timeout,
+            search_timeout: Duration::from_secs(self.config.search_timeout_secs),
+        };
         let (requested_mcp, builtin): (Vec<String>, Vec<String>) = selected.iter().cloned().partition(|n| crate::mcp::tool::is_mcp_name(n));
         let mut tools: Vec<Arc<dyn AgentTool>> = self.registry.build(&builtin, &ctx)?;
         let caller_tools: Vec<String> = req.caller_tools.iter().map(|t| t.name.clone()).collect();

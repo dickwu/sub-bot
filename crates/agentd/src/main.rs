@@ -329,7 +329,7 @@ fn issue_log_dir(cli: &Cli) -> Option<PathBuf> {
 
 fn install_reporter(cfg: &config::Config, cli: &Cli) {
     let secrets = cfg.clients.iter().flat_map(|c| c.webhook_secret.iter().cloned().chain(c.resolved_webhooks.iter().filter_map(|t| t.target.secret.clone()))).collect();
-    issues::install(issues::Reporter::new(&cfg.alerts, issue_log_dir(cli), secrets));
+    issues::install(issues::Reporter::with_log_limit(&cfg.alerts, issue_log_dir(cli), secrets, std::time::Duration::from_secs(cfg.fs_timeout_secs)));
 }
 
 fn startup_failure(error: Option<&anyhow::Error>) -> (String, issues::IssueEvent) {
@@ -545,6 +545,7 @@ async fn run() -> anyhow::Result<()> {
     if let Cmd::Serve { stream_idle_timeout_secs: Some(secs), .. } = cli.cmd {
         loaded.stream_idle_timeout_secs = secs;
     }
+    agent_ai::http::set_keepalive_timeout(std::time::Duration::from_secs(loaded.tcp_keepalive_timeout_secs));
     #[cfg(unix)]
     if let Cmd::Serve { unix_socket: Some(path), .. } = &cli.cmd {
         loaded.unix_socket = Some(path.clone().unwrap_or_else(|| loaded.data_dir().join("sub-bot.sock")));

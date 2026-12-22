@@ -1,9 +1,6 @@
 //! 核心编码工具（对应 pi `coding-agent/src/core/tools/{read,write,ls,bash}.ts`）。仅支持 macOS 和 Linux。
 //! 文件工具按词法检查相对路径，OS 仍可跟随符号链接；bash 只设置启动 cwd，不限制文件访问。
-use agent_core::{
-    blocking::{self, FS_TIMEOUT},
-    AgentTool, ExecutionMode, ToolResult, UpdateSink,
-};
+use agent_core::{blocking, AgentTool, ExecutionMode, ToolResult, UpdateSink};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -149,17 +146,21 @@ fn list_dir(dir: &Path, abandoned: &CancellationToken) -> Result<String> {
 
 pub struct ReadTool {
     pub root: PathBuf,
+    pub timeout: Duration,
 }
 pub struct WriteTool {
     pub root: PathBuf,
+    pub timeout: Duration,
 }
 pub struct LsTool {
     pub root: PathBuf,
+    pub timeout: Duration,
 }
 pub struct BashTool {
     pub root: PathBuf,
     /// 子进程环境变量策略（默认剔除密钥变量）
     pub env: crate::ShellEnv,
+    pub timeout: Duration,
 }
 
 #[async_trait::async_trait]
@@ -176,7 +177,7 @@ impl AgentTool for ReadTool {
     async fn execute(&self, _id: &str, args: Value, cancel: CancellationToken, _u: UpdateSink) -> Result<ToolResult> {
         let path = resolve_in_root(&self.root, arg_str(&args, "path")?)?;
         let target = path.clone();
-        Ok(ToolResult::text(on_blocking_thread(&path, FS_TIMEOUT, &cancel, move |_| read_text(&target)).await?))
+        Ok(ToolResult::text(on_blocking_thread(&path, self.timeout, &cancel, move |_| read_text(&target)).await?))
     }
 }
 
@@ -198,7 +199,7 @@ impl AgentTool for WriteTool {
     async fn execute(&self, _id: &str, args: Value, cancel: CancellationToken, _u: UpdateSink) -> Result<ToolResult> {
         let path = resolve_in_root(&self.root, arg_str(&args, "path")?)?;
         let target = path.clone();
-        let written = on_blocking_thread(&path, FS_TIMEOUT, &cancel, move |abandoned| {
+        let written = on_blocking_thread(&path, self.timeout, &cancel, move |abandoned| {
             let content = arg_str(&args, "content")?;
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -226,7 +227,7 @@ impl AgentTool for LsTool {
         let p = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
         let dir = resolve_in_root(&self.root, p)?;
         let target = dir.clone();
-        Ok(ToolResult::text(on_blocking_thread(&dir, FS_TIMEOUT, &cancel, move |abandoned| list_dir(&target, abandoned)).await?))
+        Ok(ToolResult::text(on_blocking_thread(&dir, self.timeout, &cancel, move |abandoned| list_dir(&target, abandoned)).await?))
     }
 }
 
@@ -254,7 +255,7 @@ impl AgentTool for BashTool {
         // 不把 provider key / 服务 token 等密钥传给子进程
         self.env.apply(&mut c);
         // spawn 要等子进程 chdir + exec 完成，工作目录卡住时会一起卡住。被放弃的结果在 drop 时清理整个进程组。
-        let (mut child, group) = on_blocking_thread(&self.root, FS_TIMEOUT, &cancel, move |abandoned| {
+        let (mut child, group) = on_blocking_thread(&self.root, self.timeout, &cancel, move |abandoned| {
             ensure_wanted(abandoned)?;
             let child = c.spawn()?;
             let group = ProcessGroup(child.id().context("missing child pid")?);
@@ -307,6 +308,7 @@ impl AgentTool for BashTool {
 
 pub struct EditTool {
     pub root: PathBuf,
+    pub timeout: Duration,
 }
 
 /// 精确文本替换（对应 pi `tools/edit.ts`：`edits[]` 里每个 `oldText` 必须在文件中唯一出现）。
@@ -330,7 +332,7 @@ impl AgentTool for EditTool {
     async fn execute(&self, _id: &str, args: Value, cancel: CancellationToken, _u: UpdateSink) -> Result<ToolResult> {
         let path = resolve_in_root(&self.root, arg_str(&args, "path")?)?;
         let target = path.clone();
-        let summary = on_blocking_thread(&path, FS_TIMEOUT, &cancel, move |abandoned| {
+        let summary = on_blocking_thread(&path, self.timeout, &cancel, move |abandoned| {
             let text = std::fs::read_to_string(&target)?;
             let edits = args.get("edits").and_then(|v| v.as_array()).context("missing 'edits' array")?;
             let edited = apply_edits(text, edits)?;
@@ -358,6 +360,7 @@ fn apply_edits(mut text: String, edits: &[Value]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_core::blocking::FS_TIMEOUT;
     use std::sync::Arc;
 
     #[tokio::test]
@@ -365,7 +368,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("agent-tools-edit-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("a.txt"), "x = 1\ny = 1\n").unwrap();
-        let t = EditTool { root: root.clone() };
+        let t = EditTool { root: root.clone(), timeout: FS_TIMEOUT };
         let sink: UpdateSink = Arc::new(|_| {});
         let ok = t.execute("1", json!({"path":"a.txt","edits":[{"oldText":"x = 1","newText":"x = 2"}]}), CancellationToken::new(), sink.clone()).await;
         assert!(ok.is_ok());
@@ -394,7 +397,7 @@ mod tests {
 
     async fn bash_interrupted(abort: bool) {
         let root = tempfile::tempdir().unwrap();
-        let tool = BashTool { root: root.path().to_owned(), env: Default::default() };
+        let tool = BashTool { root: root.path().to_owned(), env: Default::default(), timeout: FS_TIMEOUT };
         let cancel = CancellationToken::new();
         let stop = cancel.clone();
         let pidfile = root.path().join("pid");
@@ -432,7 +435,7 @@ mod tests {
     #[tokio::test]
     async fn bash_dropped_future_kills_group() {
         let root = tempfile::tempdir().unwrap();
-        let tool = BashTool { root: root.path().to_owned(), env: Default::default() };
+        let tool = BashTool { root: root.path().to_owned(), env: Default::default(), timeout: FS_TIMEOUT };
         let task = tokio::spawn(async move { tool.execute("1", json!({"command": "sleep 30 & echo $! > pid; wait"}), CancellationToken::new(), Arc::new(|_| {})).await });
         let pid = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -454,7 +457,7 @@ mod tests {
     #[tokio::test]
     async fn bash_output_is_bounded() {
         let root = tempfile::tempdir().unwrap();
-        let tool = BashTool { root: root.path().to_owned(), env: Default::default() };
+        let tool = BashTool { root: root.path().to_owned(), env: Default::default(), timeout: FS_TIMEOUT };
         let result = tool.execute("1", json!({"command": "yes | head -c 5000000; yes | head -c 5000000 >&2"}), CancellationToken::new(), Arc::new(|_| {})).await.unwrap();
         let text = out_text(&result);
         assert!(!result.is_error);
@@ -467,7 +470,7 @@ mod tests {
     async fn read_and_ls_are_bounded() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("big"), vec![b'x'; 3 * 1024 * 1024]).unwrap();
-        let read = ReadTool { root: root.path().to_owned() };
+        let read = ReadTool { root: root.path().to_owned(), timeout: FS_TIMEOUT };
         let result = read.execute("1", json!({"path": "big"}), CancellationToken::new(), Arc::new(|_| {})).await.unwrap();
         let text = out_text(&result);
         assert!(text.len() < MAX_READ_BYTES);
@@ -475,7 +478,7 @@ mod tests {
         for i in 0..1005 {
             std::fs::write(root.path().join(format!("entry-{i}")), "").unwrap();
         }
-        let ls = LsTool { root: root.path().to_owned() };
+        let ls = LsTool { root: root.path().to_owned(), timeout: FS_TIMEOUT };
         let result = ls.execute("1", json!({}), CancellationToken::new(), Arc::new(|_| {})).await.unwrap();
         let text = out_text(&result);
         assert_eq!(text.lines().count(), MAX_LS_ENTRIES + 1);
@@ -493,7 +496,7 @@ mod tests {
         let root = std::env::temp_dir();
         let sink: UpdateSink = Arc::new(|_| {});
         let run = |env: crate::ShellEnv, cmd: &'static str| {
-            let t = BashTool { root: root.clone(), env };
+            let t = BashTool { root: root.clone(), env, timeout: FS_TIMEOUT };
             let sink = sink.clone();
             async move { out_text(&t.execute("1", json!({"command": cmd}), CancellationToken::new(), sink).await.unwrap()) }
         };

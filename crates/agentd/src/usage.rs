@@ -210,13 +210,24 @@ pub struct Journal {
 }
 
 impl Journal {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir, write_lock: Mutex::new(()), prepared: AtomicBool::new(false), failing: AtomicBool::new(false), limit: FS_TIMEOUT }
+        Self::with_timeout(dir, FS_TIMEOUT)
+    }
+
+    pub fn with_timeout(dir: PathBuf, limit: Duration) -> Self {
+        Self { dir, write_lock: Mutex::new(()), prepared: AtomicBool::new(false), failing: AtomicBool::new(false), limit }
     }
 
     /// `<dataDir>/usage`
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn for_data_dir(data_dir: &Path) -> Self {
         Self::new(data_dir.join(USAGE_DIR))
+    }
+
+    /// `<dataDir>/usage`（自定义单次写入时限）
+    pub fn for_data_dir_with_timeout(data_dir: &Path, limit: Duration) -> Self {
+        Self::with_timeout(data_dir.join(USAGE_DIR), limit)
     }
 
     #[cfg(test)]

@@ -92,7 +92,7 @@ fn assert_aborted(result: anyhow::Result<ToolResult>) {
 async fn stuck_read_can_be_aborted() {
     let dir = tempfile::tempdir().unwrap();
     let _hung = HungFile::create(dir.path().join("f"));
-    assert_aborted(abort_stuck_call(ReadTool { root: dir.path().to_owned() }, json!({"path": "f"})).await);
+    assert_aborted(abort_stuck_call(ReadTool { root: dir.path().to_owned(), timeout: agent_core::blocking::FS_TIMEOUT }, json!({"path": "f"})).await);
 }
 
 /// 模型已被告知失败的 write / edit，之后路径恢复时不能再悄悄改文件。
@@ -100,7 +100,7 @@ async fn stuck_read_can_be_aborted() {
 async fn aborted_write_does_not_write_after_the_path_recovers() {
     let dir = tempfile::tempdir().unwrap();
     let mut hung = HungFile::create(dir.path().join("f"));
-    assert_aborted(abort_stuck_call(WriteTool { root: dir.path().to_owned() }, json!({"path": "f", "content": "x"})).await);
+    assert_aborted(abort_stuck_call(WriteTool { root: dir.path().to_owned(), timeout: agent_core::blocking::FS_TIMEOUT }, json!({"path": "f", "content": "x"})).await);
     assert_eq!(hung.late_writes(), "");
 }
 
@@ -111,7 +111,7 @@ async fn edit_aborted_while_saving_does_not_write_after_the_path_recovers() {
         let dir = tempfile::tempdir().unwrap();
         let mut hung = HungFile::create(dir.path().join("f"));
         hung.serve_once("old".to_string() + &" ".repeat(256 * 1024));
-        let result = abort_stuck_call(EditTool { root: dir.path().to_owned() }, edit.clone()).await;
+        let result = abort_stuck_call(EditTool { root: dir.path().to_owned(), timeout: agent_core::blocking::FS_TIMEOUT }, edit.clone()).await;
         // 并行的测试会启动子进程：它在 exec 之前短暂持有 FIFO 读端的副本，“打开写入”就不会卡住。重来一次。
         if result.as_ref().is_err_and(|e| e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)) {
             continue;
@@ -129,7 +129,7 @@ async fn edit_aborted_while_reading_does_not_write_after_the_path_recovers() {
     let path = dir.path().join("f");
     let mut hung = HungFile::create(path.clone());
     let edit = json!({"path": "f", "edits": [{"oldText": "old", "newText": "new"}]});
-    assert_aborted(abort_stuck_call(EditTool { root: dir.path().to_owned() }, edit).await);
+    assert_aborted(abort_stuck_call(EditTool { root: dir.path().to_owned(), timeout: agent_core::blocking::FS_TIMEOUT }, edit).await);
     hung.release("old");
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(!path.exists(), "the abandoned edit wrote {:?}", std::fs::read_to_string(&path));
@@ -141,9 +141,9 @@ async fn stuck_searches_can_be_aborted() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "needle\n").unwrap();
     let _hung = HungFile::create(dir.path().join(".ignore"));
-    let grep = abort_stuck_call(GrepTool { root: dir.path().to_owned() }, json!({"pattern": "needle"})).await;
+    let grep = abort_stuck_call(GrepTool { root: dir.path().to_owned(), timeout: crate::builtin::search::SEARCH_TIMEOUT }, json!({"pattern": "needle"})).await;
     assert_eq!(grep.unwrap_err().to_string(), "grep aborted");
-    let find = abort_stuck_call(FindTool { root: dir.path().to_owned() }, json!({"pattern": "*.txt"})).await;
+    let find = abort_stuck_call(FindTool { root: dir.path().to_owned(), timeout: crate::builtin::search::SEARCH_TIMEOUT }, json!({"pattern": "*.txt"})).await;
     assert_eq!(find.unwrap_err().to_string(), "find aborted");
 }
 
@@ -154,4 +154,23 @@ async fn stuck_operation_times_out_with_an_actionable_error() {
     let path = hung.link.clone();
     let error = on_blocking_thread(&hung.link, Duration::from_millis(50), &CancellationToken::new(), move |_| Ok(std::fs::read(path)?)).await.unwrap_err();
     assert!(error.to_string().starts_with("filesystem operation timed out after"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_context_custom_fs_and_search_timeouts_take_effect() {
+    let dir = tempfile::tempdir().unwrap();
+    let _hung_file = HungFile::create(dir.path().join("f"));
+    let _hung_ignore = HungFile::create(dir.path().join(".ignore"));
+    let ctx = crate::ToolContext { cwd: dir.path().to_owned(), fs_timeout: Duration::from_millis(80), search_timeout: Duration::from_millis(80), ..Default::default() };
+    let tools = crate::ToolRegistry::with_builtins().build(&["read".into(), "grep".into()], &ctx).unwrap();
+    let read_err = tokio::time::timeout(Duration::from_secs(2), tools[0].execute("1", json!({"path": "f"}), CancellationToken::new(), Arc::new(|_| {})))
+        .await
+        .expect("read did not honour custom fs_timeout")
+        .unwrap_err();
+    assert!(read_err.to_string().starts_with("filesystem operation timed out after"), "{read_err}");
+    let grep_err = tokio::time::timeout(Duration::from_secs(2), tools[1].execute("2", json!({"pattern": "x"}), CancellationToken::new(), Arc::new(|_| {})))
+        .await
+        .expect("grep did not honour custom search_timeout")
+        .unwrap_err();
+    assert!(grep_err.to_string().starts_with("filesystem operation timed out after"), "{grep_err}");
 }
